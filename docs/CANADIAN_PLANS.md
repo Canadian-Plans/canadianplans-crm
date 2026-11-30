@@ -187,7 +187,7 @@ storefront's pre-arrival form sends.
    (Settings → Email).
 6. **The intake check** (`INTAKE_CHECK_WORKSPACE_ID`) and the AI assistant are
    off.
-7. **Migrations `0000` to `0040` are applied; `0041` waits.** `0034` to `0037` (Ask AI's saved chat,
+7. **Migrations `0000` to `0040`, `0042` and `0043` are applied; `0041` is skipped.** `0034` to `0037` (Ask AI's saved chat,
    its sweep and its effort level), `0038` (plain tasks: a task's lead may be
    empty) and `0039` (`0039_ai_chat_erasure`: a customer's erasure reaches Ask
    AI's saved chats, and the chats of people gone from a site are deleted)
@@ -202,9 +202,12 @@ storefront's pre-arrival form sends.
    `0042_order_submitted_from` (the IP address and country an order was
    placed from, shown on the lead page to staff who see contact details) and
    `0043_restricted_lead_submitted_from` (a restricted lead cannot get them
-   back) are prepared, not applied. **Apply both before deploying the backend
-   that reads them**: the lead page's queries select the new columns, so a
-   backend deployed first would fail to load leads.
+   back) were applied on 2026-11-30 through the Supabase SQL connection, in one
+   transaction with their tracker rows (43 rows), before the backend that
+   reads them was deployed. `0041` was left out on purpose: it adds a trigger
+   on every lead write for a Get Canada Sim site this database does not have.
+   Because the tracker now holds later migrations, `db:migrate` will never
+   apply `0041`; apply it by hand if it is ever wanted.
 8. **Features that need configuration before they show** (docs/ENV.md): the
    Analytics page (`UMAMI_API_URL`, `UMAMI_API_KEY`, `UMAMI_WORKSPACE_WEBSITES`;
    check the old platform's `UMAMI_*` variables on the Railway service against
