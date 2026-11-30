@@ -32,6 +32,7 @@ import {
   idempotencyKeyHash,
   IdempotencyError,
   requestFingerprint,
+  withoutSubmittedFrom,
   type IdempotencyInput,
 } from '../leads/idempotency.js';
 import {
@@ -251,7 +252,10 @@ export function createWebsiteRouter(dependencies: WebsiteRouteDependencies): Rou
       const idempotency: IdempotencyInput | undefined =
         key.keyHash === undefined
           ? undefined
-          : { keyHash: key.keyHash, fingerprint: requestFingerprint(body.data) };
+          : {
+              keyHash: key.keyHash,
+              fingerprint: requestFingerprint(withoutSubmittedFrom(body.data)),
+            };
 
       // The registry decides what a lead of this type must carry. The detail
       // names the refused part only, never a submitted value.
@@ -281,6 +285,7 @@ export function createWebsiteRouter(dependencies: WebsiteRouteDependencies): Rou
           consentVersion: body.data.consentVersion,
           submit: body.data.submit,
           order: body.data.order,
+          submittedFrom: body.data.submittedFrom,
           idempotency,
         });
         res.status(201).json({
@@ -389,7 +394,10 @@ export function createWebsiteRouter(dependencies: WebsiteRouteDependencies): Rou
           ? undefined
           : {
               keyHash: key.keyHash,
-              fingerprint: requestFingerprint({ leadId: leadId.data, body: body.data }),
+              fingerprint: requestFingerprint({
+                leadId: leadId.data,
+                body: withoutSubmittedFrom(body.data),
+              }),
             };
 
       const grantToken = requireDraftGrant(req);
@@ -412,6 +420,7 @@ export function createWebsiteRouter(dependencies: WebsiteRouteDependencies): Rou
           consentVersion: body.data.consentVersion,
           order: body.data.order,
           submit: body.data.submit,
+          submittedFrom: body.data.submittedFrom,
           idempotency,
         });
 

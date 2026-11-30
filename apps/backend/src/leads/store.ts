@@ -29,6 +29,7 @@ import {
   type LeadView,
   type PropertyCatalog,
   type RawAttribution,
+  type SubmittedFrom,
 } from '@canadian-plans/contracts';
 
 import { fireFlows, runQueuedStarts } from '../automations/engine.js';
@@ -127,6 +128,19 @@ function isExternalRefViolation(error: unknown): boolean {
   return false;
 }
 
+/**
+ * The order's origin as stored: only for an order lead type, and only what the
+ * website sent. Never written to the audit trail (an IP address is personal
+ * data the audit does not need).
+ */
+function submittedFromColumns(
+  leadType: string,
+  from: SubmittedFrom | undefined,
+): { submittedIp?: string; submittedCountry?: string | null } {
+  if (!from || !isOrderLeadType(leadType)) return {};
+  return { submittedIp: from.ip, submittedCountry: from.country ?? null };
+}
+
 export interface CreateLeadInput {
   workspaceId: string;
   actorId: string;
@@ -143,6 +157,8 @@ export interface CreateLeadInput {
   submit?: boolean;
   /** An order lead type's plan; frozen when the lead is submitted. */
   order?: LeadOrderIntake;
+  /** Where the order was placed from; stored only with `submit` on an order lead type. */
+  submittedFrom?: SubmittedFrom;
   /**
    * The hashed idempotency key and body fingerprint of a website submit. A
    * retry with both replays the first lead; a key reused with another body
@@ -197,6 +213,8 @@ export interface UpdateLeadInput {
   order?: LeadOrderIntake;
   /** Submit the draft with this save: its plan is frozen and the grant edits nothing more. */
   submit?: boolean;
+  /** As on `CreateLeadInput`: stored only with `submit` on an order lead type. */
+  submittedFrom?: SubmittedFrom;
   /** As on `CreateLeadInput`; honoured only with `submit: true`. */
   idempotency?: IdempotencyInput;
 }
@@ -632,6 +650,7 @@ export class DatabaseLeadStore implements LeadStore {
             attribution,
             consentVersion: input.consentVersion,
             ...(orderDetails ? { orderDetails } : {}),
+            ...(input.submit ? submittedFromColumns(input.leadType, input.submittedFrom) : {}),
           })
           .returning(summaryColumns);
         if (!leadRow) throw new Error('lead insert did not return a row');
@@ -839,6 +858,7 @@ export class DatabaseLeadStore implements LeadStore {
         if (input.submit) {
           updates.status = 'submitted';
           changedFields.push('status');
+          Object.assign(updates, submittedFromColumns(grant.leadType, input.submittedFrom));
         }
         if (movedOnSubmit) {
           updates.stage = submittedLeadStage(grant.leadType);

@@ -157,6 +157,8 @@ export {
   type UpdateLeadRequest,
   type UpdateLeadRequestInput,
   type UpdateLeadResponse,
+  submittedFromSchema,
+  type SubmittedFrom,
 } from './leads';
 
 export {

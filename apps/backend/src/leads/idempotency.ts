@@ -45,6 +45,19 @@ export function requestFingerprint(value: unknown): string {
   return `sha256:${createHash('sha256').update(canonical).digest('hex')}`;
 }
 
+/**
+ * The body a submission's idempotency key is checked against: the request
+ * without where it was sent from. A retry of the same submission from another
+ * network (a phone moving from Wi-Fi to mobile data) is the same submission,
+ * not a conflict.
+ */
+export function withoutSubmittedFrom<T extends { submittedFrom?: unknown }>(
+  body: T,
+): Omit<T, 'submittedFrom'> {
+  const { submittedFrom: _submittedFrom, ...rest } = body;
+  return rest;
+}
+
 /** The only form an idempotency key is stored or compared in; the raw key is never kept. */
 export function idempotencyKeyHash(key: string): string {
   return createHash('sha256').update(key, 'utf8').digest('hex');

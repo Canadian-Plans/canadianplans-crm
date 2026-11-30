@@ -7,6 +7,7 @@ import {
   leadFormSchema,
   leadStatusSchema,
   leadTypeSchema,
+  submittedFromSchema,
 } from './leads';
 import { automationKeySchema } from './automation-keys';
 import {
@@ -246,6 +247,11 @@ export const leadDetailSchema = leadListItemSchema.extend({
   customValues: z.record(propertyKeySchema, leadPropertyValueSchema).optional(),
   /** The order details of an order lead type (`orderLeadTypes`); only with contact access. */
   order: leadOrderSchema.optional(),
+  /**
+   * Where a submitted order was placed from (IP address and country); only
+   * with contact access, and only for orders submitted since it was recorded.
+   */
+  submittedFrom: submittedFromSchema.optional(),
 });
 export type LeadDetail = z.infer<typeof leadDetailSchema>;
 

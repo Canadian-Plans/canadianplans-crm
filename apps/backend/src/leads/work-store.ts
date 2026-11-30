@@ -1418,8 +1418,14 @@ export class DatabaseLeadWorkStore implements LeadWorkStore {
       }
       const detail = await selectLeadDetail(tx, input.workspaceId, input.leadId, input.catalog);
       if (!detail) return undefined;
-      // Custom values and the order travel with contact visibility, as the form does.
-      const { customValues: _customValues, order: _order, ...rest } = detail;
+      // Custom values, the order and where it was placed from travel with
+      // contact visibility, as the form does.
+      const {
+        customValues: _customValues,
+        order: _order,
+        submittedFrom: _submittedFrom,
+        ...rest
+      } = detail;
       const lead: LeadDetail = rest;
       return {
         lead,

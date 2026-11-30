@@ -149,6 +149,32 @@ describe('LeadRecord', () => {
     expect(mocks.getStaffLead).toHaveBeenCalledWith('staff-token', WORKSPACE, LEAD);
   });
 
+  it('shows where an order was placed from, with the country’s flag', async () => {
+    mocks.getStaffLead.mockResolvedValue(
+      response({ lead: { ...lead, submittedFrom: { ip: '203.0.113.7', country: 'CA' } } }),
+    );
+    render(<LeadRecord workspaceSlug="canadawide" leadId={LEAD} />);
+    const ip = await screen.findByText('203.0.113.7');
+    const row = ip.closest('div');
+    if (!row) throw new Error('expected the field row');
+    expect(row.textContent).toContain('Order placed from');
+    expect(row.textContent).toContain('\u{1F1E8}\u{1F1E6}');
+    expect(within(row).getByTitle('CA').textContent).toContain('Canada');
+  });
+
+  it('shows the address alone when the country is unknown, and nothing for older leads', async () => {
+    mocks.getStaffLead.mockResolvedValue(
+      response({ lead: { ...lead, submittedFrom: { ip: '2001:db8::1' } } }),
+    );
+    const { unmount } = render(<LeadRecord workspaceSlug="canadawide" leadId={LEAD} />);
+    expect(await screen.findByText('2001:db8::1')).toBeTruthy();
+    unmount();
+    mocks.getStaffLead.mockResolvedValue(response());
+    render(<LeadRecord workspaceSlug="canadawide" leadId={LEAD} />);
+    await screen.findByText('avery@example.test');
+    expect(screen.queryByText('Order placed from')).toBeNull();
+  });
+
   it('lists the person’s other requests, each linked, and nothing when there are none', async () => {
     const { unmount } = render(<LeadRecord workspaceSlug="canadawide" leadId={LEAD} />);
     await screen.findByRole('heading', { level: 1, name: 'Avery Example' });

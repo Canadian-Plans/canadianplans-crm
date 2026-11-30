@@ -81,7 +81,7 @@ import { emailSkippedText, StageMoveDialog, stageMoveRefusal } from './stage-mov
 import { useLeadWorkspace } from './use-lead-workspace';
 import { LoadingSkeleton } from '../crm/loading-skeleton';
 import { LEAD_WORK_SAVED } from '../../lib/lead-work-events';
-import { countryName } from '../../lib/countries';
+import { countryFlag, countryName } from '../../lib/countries';
 import { readableSource } from '../../lib/source-label';
 
 const ATTRIBUTION_LABELS: Record<string, string> = {
@@ -1061,6 +1061,19 @@ export function LeadRecord({
               <Field label="Country">
                 <span title={lead.contact.countryCode}>
                   {countryName(lead.contact.countryCode)}
+                </span>
+              </Field>
+            ) : null}
+            {lead.submittedFrom ? (
+              <Field label="Order placed from">
+                <span className="inline-flex flex-wrap items-center gap-x-2">
+                  {lead.submittedFrom.country ? (
+                    <span title={lead.submittedFrom.country}>
+                      <span aria-hidden="true">{countryFlag(lead.submittedFrom.country)}</span>{' '}
+                      {countryName(lead.submittedFrom.country)}
+                    </span>
+                  ) : null}
+                  <span className="font-mono text-xs">{lead.submittedFrom.ip}</span>
                 </span>
               </Field>
             ) : null}

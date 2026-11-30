@@ -1085,6 +1085,24 @@ function orderOf(row: Pick<LeadRow, 'leadType' | 'orderDetails'>): Pick<LeadDeta
   return isOrderLeadType(row.leadType) ? { order: toLeadOrder(row.orderDetails) } : {};
 }
 
+/** Where a submitted order was placed from, when it was recorded. */
+const SUBMITTED_FROM_COLUMNS = sql.raw(
+  `host(l.submitted_ip) as "submittedIp", l.submitted_country as "submittedCountry"`,
+);
+interface SubmittedFromRow {
+  submittedIp: string | null;
+  submittedCountry: string | null;
+}
+function submittedFromOf(row: SubmittedFromRow): Pick<LeadDetail, 'submittedFrom'> {
+  if (!row.submittedIp) return {};
+  return {
+    submittedFrom: {
+      ip: row.submittedIp,
+      ...(row.submittedCountry ? { country: row.submittedCountry } : {}),
+    },
+  };
+}
+
 /** One lead with its form, custom values and order, for the lead page. Archived leads are readable; restricted ones are not. */
 export async function selectLeadDetail(
   tx: TenantTransaction,
@@ -1092,9 +1110,11 @@ export async function selectLeadDetail(
   leadId: string,
   catalog?: PropertyCatalog,
 ): Promise<LeadDetail | undefined> {
-  const [row] = await tx.execute<LeadRow & { payload: unknown; customValues: unknown }>(sql`
+  const [row] = await tx.execute<
+    LeadRow & SubmittedFromRow & { payload: unknown; customValues: unknown }
+  >(sql`
     select ${LEAD_COLUMNS} ${LEAD_TIMESTAMPS}, l.payload, l.custom_values as "customValues",
-      l.order_details as "orderDetails"
+      l.order_details as "orderDetails", ${SUBMITTED_FROM_COLUMNS}
     from app.leads l
     ${OPEN_TASK_SUMMARY}
     where l.workspace_id = ${workspaceId}
@@ -1108,6 +1128,7 @@ export async function selectLeadDetail(
     form: form.success ? form.data : null,
     customValues: toCustomValues(row.customValues, catalog),
     ...orderOf(row),
+    ...submittedFromOf(row),
   };
 }
 
@@ -1266,22 +1287,24 @@ export async function selectLeadWithWork(
   catalog: PropertyCatalog,
 ): Promise<LeadWithWork | undefined> {
   const [row] = await tx.execute<
-    LeadRow & {
-      payload: unknown;
-      customValues: unknown;
-      activities: ActivityRow[];
-      tasks: TaskRow[];
-      related: unknown[];
-      identities: unknown[];
-      documents: unknown[];
-      changeRequest: unknown;
-    }
+    LeadRow &
+      SubmittedFromRow & {
+        payload: unknown;
+        customValues: unknown;
+        activities: ActivityRow[];
+        tasks: TaskRow[];
+        related: unknown[];
+        identities: unknown[];
+        documents: unknown[];
+        changeRequest: unknown;
+      }
   >(sql`
     select
       ${LEAD_COLUMNS} ${LEAD_TIMESTAMPS},
       l.payload,
       l.custom_values as "customValues",
       l.order_details as "orderDetails",
+      ${SUBMITTED_FROM_COLUMNS},
       (
         select coalesce(json_agg(json_build_object(
           'id', a.id,
@@ -1387,6 +1410,7 @@ export async function selectLeadWithWork(
       form: form.success ? form.data : null,
       customValues: toCustomValues(row.customValues, catalog),
       ...orderOf(row),
+      ...submittedFromOf(row),
     },
     activities: row.activities.map(toLeadActivity),
     tasks: row.tasks.map(toLeadTask),

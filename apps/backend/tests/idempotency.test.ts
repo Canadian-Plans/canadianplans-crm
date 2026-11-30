@@ -7,6 +7,7 @@ import {
   IdempotencyError,
   idempotencyKeyHash,
   requestFingerprint,
+  withoutSubmittedFrom,
 } from '../src/leads/idempotency.js';
 
 describe('requestFingerprint', () => {
@@ -46,6 +47,22 @@ describe('requestFingerprint', () => {
       'invalid_request_fingerprint',
     );
     expect(() => requestFingerprint({ a: () => 1 })).toThrow('invalid_request_fingerprint');
+  });
+});
+
+describe('withoutSubmittedFrom', () => {
+  it('fingerprints a retry from another IP address as the same submission', () => {
+    const body = { leadType: 'sim_order', submit: true, order: { planId: 'p', quantity: 1 } };
+    const first = { ...body, submittedFrom: { ip: '203.0.113.7', country: 'CA' } };
+    const retry = { ...body, submittedFrom: { ip: '2001:db8::1' } };
+    expect(requestFingerprint(withoutSubmittedFrom(first))).toBe(
+      requestFingerprint(withoutSubmittedFrom(retry)),
+    );
+    expect(requestFingerprint(withoutSubmittedFrom(first))).toBe(requestFingerprint(body));
+    const draft = { ...body, submit: false, submittedFrom: { ip: '203.0.113.7' } };
+    expect(requestFingerprint(withoutSubmittedFrom(draft))).not.toBe(
+      requestFingerprint(withoutSubmittedFrom(first)),
+    );
   });
 });
 

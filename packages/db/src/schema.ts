@@ -13,6 +13,7 @@ import {
   date,
   foreignKey,
   index,
+  inet,
   integer,
   jsonb,
   pgPolicy,
@@ -436,6 +437,15 @@ export const leads = appSchema
        */
       orderDetails: jsonb('order_details').notNull().default({}),
       consentVersion: text('consent_version').notNull(),
+      /**
+       * Where a submitted order lead was placed from, sent by the website's
+       * server: the visitor's IP address and its ISO country code (when the
+       * website's host knows it). Kept with the order to spot fake orders;
+       * shown only to staff who see contact details. Null for every other
+       * lead and for orders submitted before it was recorded.
+       */
+      submittedIp: inet('submitted_ip'),
+      submittedCountry: text('submitted_country'),
       customerDataRestrictedAt: timestamp('customer_data_restricted_at', {
         withTimezone: true,
         mode: 'date',
@@ -451,6 +461,10 @@ export const leads = appSchema
       check('leads_lead_type_check', sql`${table.leadType} ~ '^[a-z0-9_]{1,64}$'`),
       check('leads_custom_values_check', sql`jsonb_typeof(${table.customValues}) = 'object'`),
       check('leads_order_details_check', sql`jsonb_typeof(${table.orderDetails}) = 'object'`),
+      check(
+        'leads_submitted_country_check',
+        sql`${table.submittedCountry} is null or ${table.submittedCountry} ~ '^[A-Z]{2}$'`,
+      ),
       check(
         'leads_external_ref_check',
         sql`${table.externalRef} is null or char_length(${table.externalRef}) between 1 and 128`,

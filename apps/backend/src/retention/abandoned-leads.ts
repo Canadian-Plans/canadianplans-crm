@@ -128,6 +128,8 @@ export class DatabaseAbandonedLeadPruner {
               email: null,
               phone: null,
               countryCode: null,
+              submittedIp: null,
+              submittedCountry: null,
               payload: null,
               customValues: sql`'{}'::jsonb`,
               contactId: null,

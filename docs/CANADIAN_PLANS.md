@@ -199,6 +199,12 @@ storefront's pre-arrival form sends.
    (GT Sales' copy of Get Canada Sim orders into its old admin) is prepared,
    not applied; here it does nothing, as this database has no Get Canada Sim
    site, and is applied only to keep the migration history aligned.
+   `0042_order_submitted_from` (the IP address and country an order was
+   placed from, shown on the lead page to staff who see contact details) and
+   `0043_restricted_lead_submitted_from` (a restricted lead cannot get them
+   back) are prepared, not applied. **Apply both before deploying the backend
+   that reads them**: the lead page's queries select the new columns, so a
+   backend deployed first would fail to load leads.
 8. **Features that need configuration before they show** (docs/ENV.md): the
    Analytics page (`UMAMI_API_URL`, `UMAMI_API_KEY`, `UMAMI_WORKSPACE_WEBSITES`;
    check the old platform's `UMAMI_*` variables on the Railway service against

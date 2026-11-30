@@ -460,9 +460,15 @@ export function createStaffRouter(dependencies: StaffRouteDependencies): Router 
     return { ...lead, order: { ...lead.order, plan } };
   }
 
-  // Custom values and the order travel with contact visibility, as the form does.
+  // Custom values, the order and where it was placed from travel with contact
+  // visibility, as the form does.
   function withoutPersonalDetails(lead: LeadDetail): LeadDetail {
-    const { customValues: _customValues, order: _order, ...rest } = lead;
+    const {
+      customValues: _customValues,
+      order: _order,
+      submittedFrom: _submittedFrom,
+      ...rest
+    } = lead;
     return { ...withoutContact(rest), form: null };
   }
 

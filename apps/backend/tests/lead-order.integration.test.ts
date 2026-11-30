@@ -303,6 +303,82 @@ databaseTest('order details on leads', () => {
       });
     });
 
+    it('records where a submitted order was placed from, for staff who see contacts only', async () => {
+      const origin = async (leadId: string) => {
+        const [row] = await admin<{ ip: string | null; country: string | null }[]>`
+          select host(submitted_ip) as ip, submitted_country as country
+          from app.leads where id = ${leadId}
+        `;
+        return row;
+      };
+      const order = { planId: simPaid.id, quantity: 1 };
+
+      // A one-request submission keeps it.
+      const placed = await leadStore.createLead(
+        base({ submit: true, order, submittedFrom: { ip: '203.0.113.7', country: 'CA' } }),
+      );
+      expect(await origin(placed.lead.id)).toEqual({ ip: '203.0.113.7', country: 'CA' });
+      const page = await work.getLead({
+        ...ctx,
+        leadId: placed.lead.id,
+        includeWork: true,
+        catalog,
+      });
+      expect(page?.lead.submittedFrom).toEqual({ ip: '203.0.113.7', country: 'CA' });
+      // A caller without contact access gets no trace of it.
+      const hidden = await work.getLead({
+        ...ctx,
+        leadId: placed.lead.id,
+        includeWork: false,
+        catalog,
+      });
+      expect(hidden?.lead).not.toHaveProperty('submittedFrom');
+
+      // A draft save keeps nothing; its submission records it (IPv6, no country).
+      const draft = await leadStore.createLead(
+        base({ order, submittedFrom: { ip: '198.51.100.9', country: 'US' } }),
+      );
+      if (!draft.grant) throw new Error('expected a draft grant');
+      expect(await origin(draft.lead.id)).toEqual({ ip: null, country: null });
+      await leadStore.updateLead({
+        ...ctx,
+        leadId: draft.lead.id,
+        grantToken: draft.grant.token,
+        submit: true,
+        submittedFrom: { ip: '2001:db8::1' },
+      });
+      expect(await origin(draft.lead.id)).toEqual({ ip: '2001:db8::1', country: null });
+      const draftPage = await work.getLead({
+        ...ctx,
+        leadId: draft.lead.id,
+        includeWork: true,
+        catalog,
+      });
+      expect(draftPage?.lead.submittedFrom).toEqual({ ip: '2001:db8::1' });
+
+      // A lead type that is not an order keeps nothing, even submitted.
+      const message = await leadStore.createLead(
+        base({
+          leadType: 'contact_message',
+          externalRef: 'origin-contact',
+          order: undefined,
+          submit: true,
+          submittedFrom: { ip: '203.0.113.8', country: 'CA' },
+        }),
+      );
+      expect(await origin(message.lead.id)).toEqual({ ip: null, country: null });
+
+      // Once restricted, it can never be written back.
+      await admin`
+        update app.leads set submitted_ip = null, submitted_country = null,
+          customer_data_restricted_at = now()
+        where id = ${placed.lead.id}
+      `;
+      await expect(
+        admin`update app.leads set submitted_ip = '203.0.113.7' where id = ${placed.lead.id}`,
+      ).rejects.toThrow(/customer_data_restricted/);
+    });
+
     it('refuses an inactive, foreign-site, wrong-type or unknown plan and creates no lead', async () => {
       const refused = [
         ['inactive', simInactive.id],
