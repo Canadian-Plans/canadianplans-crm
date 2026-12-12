@@ -385,3 +385,7 @@ Production rollout (4 Nov 2026): both AI workspace allowlists contain
 `10000000-0000-4000-8000-000000000101` (Get Canada Sim) and
 `10000000-0000-4000-8000-000000000102` (CanadaWide). The intake-check workspace
 is not included. Provider credentials and the configured model are unchanged.
+
+### Website contact inbox
+
+`WEBSITE_CONTACT_INBOXES` is a backend-only JSON object mapping site workspace IDs to inbox addresses. Configure the Canadian Plans storefront with `{"60942550-3167-41dd-9256-c712cd8a7bc5":"info@canadianplans.com"}`. The Contact form uses the existing Resend deployment sender and records the submitted enquiry before queuing a single email. The recipient comes from this mapping, and the visitor's validated address is the reply-to. With the site's mapping or mail sender missing, intake returns unavailable. Deploy the CRM change and configure its inbox before releasing the storefront form.

@@ -19,6 +19,11 @@ import {
 import { z } from 'zod';
 
 import { sensitiveFieldsKey } from '../crypto/cipher.js';
+import {
+  isWebsiteContactMessage,
+  validWebsiteContactMessage,
+  websiteContactInbox,
+} from '../email/website-contact.js';
 import { DatabaseDraftGrantVerifier, type DraftGrantVerifier } from '../documents/grant.js';
 import { createDocumentServiceFromEnv } from '../documents/factory.js';
 import { legacyIdentityKey } from '../documents/keys.js';
@@ -272,6 +277,20 @@ export function createWebsiteRouter(dependencies: WebsiteRouteDependencies): Rou
 
       try {
         const ctx = websiteContext(req);
+        if (isWebsiteContactMessage(body.data.leadType, body.data.form)) {
+          if (
+            !body.data.submit ||
+            !idempotency ||
+            !validWebsiteContactMessage(body.data.form, body.data.contact)
+          ) {
+            sendDomainError(res, req.id, 'validation_error', 400, { field: 'form' });
+            return;
+          }
+          if (!websiteContactInbox(ctx.workspaceId)) {
+            sendDomainError(res, req.id, 'feature_not_ready', 503);
+            return;
+          }
+        }
         const result = await dependencies.leads.store.createLead({
           workspaceId: ctx.workspaceId,
           actorId: ctx.credentialId,
