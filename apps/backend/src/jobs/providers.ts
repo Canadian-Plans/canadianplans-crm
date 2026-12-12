@@ -25,6 +25,10 @@ import { createLegacyDocumentImportHandler } from '../documents/import-job.js';
 import type { DocumentService } from '../documents/service.js';
 import { customerEmailEnvironmentFromEnv } from '../email/senders.js';
 import { DatabaseEmailStore } from '../email/store.js';
+import {
+  createWebsiteContactEmailHandler,
+  WEBSITE_CONTACT_JOB_TYPE,
+} from '../email/website-contact.js';
 import { loadMachineRegistryOrDenyAll, type MachineRegistry } from '../machines/registry.js';
 import { createTrackingCodeHandler } from '../tracking/delivery.js';
 import { loadTrackingSecret } from '../tracking/secrets.js';
@@ -222,6 +226,10 @@ export function createOutboxJobHandlers(
       delivery,
       environment: staffNotificationEnvironmentFromEnv(env),
     }),
+  );
+  handlers.set(
+    WEBSITE_CONTACT_JOB_TYPE,
+    createWebsiteContactEmailHandler({ email, delivery, eligibility, env }),
   );
   return handlers;
 }

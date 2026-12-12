@@ -38,6 +38,7 @@ import {
   customerEmailEnvironmentFromEnv,
   type CustomerEmailEnvironment,
 } from '../email/senders.js';
+import { isWebsiteContactMessage, queueWebsiteContactEmail } from '../email/website-contact.js';
 import { loadPlanForFreeze } from '../plans/store.js';
 import { sanitizeLogIdentifier } from '../http/logger.js';
 import { sanitizeAttribution } from './attribution.js';
@@ -675,7 +676,9 @@ export class DatabaseLeadStore implements LeadStore {
         });
         const moved =
           stage !== firstStage ? await recordSubmittedMove(tx, input, leadRow.id) : undefined;
-        if (input.submit) {
+        if (input.submit && isWebsiteContactMessage(input.leadType, input.form)) {
+          await queueWebsiteContactEmail(tx, input.workspaceId, leadRow.id);
+        } else if (input.submit) {
           await this.fireSubmitFlows(
             tx,
             input,
