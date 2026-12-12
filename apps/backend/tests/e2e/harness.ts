@@ -841,7 +841,7 @@ const assistantEngine: AssistantEngine = {
           : {
               leadId,
               title: question.slice('Create a task:'.length).trim(),
-              dueDate: '2026-12-01',
+              dueDate: process.env['E2E_AI_TASK_DATE'],
               assignee: 'me',
             },
       );

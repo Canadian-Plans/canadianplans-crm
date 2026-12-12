@@ -10,6 +10,12 @@ import { basePlaywrightConfig } from '@canadian-plans/config/playwright.base';
  *    staff verifier admits one seeded owner for the e2e bearer token;
  *  - the e2e admin build on 3101.
  */
+// Both processes share one future date, even if the suite crosses midnight.
+// AI tasks must not add a second overdue lead to the dashboard fixture.
+process.env['E2E_AI_TASK_DATE'] ??= new Date(Date.now() + 7 * 86_400_000)
+  .toISOString()
+  .slice(0, 10);
+
 const HARNESS_PORT = 4100;
 const ADMIN_PORT = 3101;
 const STAFF_BEARER = process.env['E2E_STAFF_BEARER'] ?? 'e2e-staff-session-owner';
