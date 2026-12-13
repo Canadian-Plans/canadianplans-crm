@@ -4,22 +4,10 @@ import { createDatabaseClient, type DatabaseClient } from '@canadian-plans/db';
 import { applyMigrations } from '@canadian-plans/db/migrations';
 
 import { DatabaseAnalyticsStore, comparisonRange } from '../src/analytics/store.js';
-
-function getDisposableTestDatabaseUrl(): string | undefined {
-  const migrationUrl = process.env.TEST_MIGRATION_DATABASE_URL;
-  const destructiveTestsEnabled = process.env.DB_TEST_ALLOW_DESTRUCTIVE === '1';
-  if (!migrationUrl && !destructiveTestsEnabled && !process.env.CI) return undefined;
-  if (!migrationUrl || !destructiveTestsEnabled) {
-    throw new Error(
-      'Database integration tests require TEST_MIGRATION_DATABASE_URL and DB_TEST_ALLOW_DESTRUCTIVE=1 together.',
-    );
-  }
-  const databaseName = decodeURIComponent(new URL(migrationUrl).pathname.slice(1));
-  if (!databaseName.endsWith('_test')) {
-    throw new Error('TEST_MIGRATION_DATABASE_URL must name a disposable database ending in _test.');
-  }
-  return migrationUrl;
-}
+import {
+  getDisposableTestDatabaseUrl,
+  TEST_RUNTIME_PASSWORD,
+} from '@canadian-plans/db/test-helpers';
 
 const migrationUrl = getDisposableTestDatabaseUrl();
 const databaseTest = migrationUrl ? describe : describe.skip;
@@ -32,7 +20,6 @@ const TEAMMATE = '26000000-0000-4000-8000-000000000b02';
 const PLAN_PERCENT = '76000000-0000-4000-8000-000000000b01';
 const PLAN_FIXED = '76000000-0000-4000-8000-000000000b02';
 const PLAN_NONE = '76000000-0000-4000-8000-000000000b03';
-const TEST_RUNTIME_PASSWORD = 'local_ci_runtime_password';
 
 const DAY = 86_400_000;
 const day = (offset: number) => new Date(Date.now() + offset * DAY).toISOString().slice(0, 10);
@@ -164,7 +151,7 @@ databaseTest('the analytics dashboard (analytics store)', () => {
       daysAgo: 3,
       leadType: 'internet',
       stage: 'won',
-      form: { planId: 'fibre-500' },
+      form: { planId: 'fibre-500', city: '  saskatoon ' },
       custom: { custom_payment_status: 'Paid', custom_commission: 'Received' },
       attribution: { utmSource: 'facebook' },
     });
@@ -179,7 +166,12 @@ databaseTest('the analytics dashboard (analytics store)', () => {
     // L5: cancelled: not new, lost.
     await lead({ daysAgo: 1, stage: 'cancelled', form: { delivery: 'esim' } });
     // L7: internet won, its slug matches no plan: won without a commission.
-    await lead({ daysAgo: 4, leadType: 'internet', stage: 'won', form: { planId: 'gone-slug' } });
+    await lead({
+      daysAgo: 4,
+      leadType: 'internet',
+      stage: 'won',
+      form: { planId: 'gone-slug', city: 'SASKATOON' },
+    });
 
     // Previous range.
     // L2: created in the previous range, frozen before plans had commissions
@@ -273,6 +265,25 @@ databaseTest('the analytics dashboard (analytics store)', () => {
     const internet = await analytics({ leadType: 'internet' });
     expect(internet.kpis.newLeads.current).toBe(2);
     expect(internet.kpis.won.current).toBe(2);
+    // Address cities are trimmed and case-folded into one; leads with no city are left out.
+    expect(internet.cities).toEqual([{ key: 'Saskatoon', total: 2, won: 2 }]);
+    // L3 (facebook) and L7 (no source), both won.
+    expect(internet.sourceSales).toEqual(
+      expect.arrayContaining([
+        { key: 'facebook', total: 1, won: 1 },
+        { key: '(none)', total: 1, won: 1 },
+      ]),
+    );
+    expect(internet.timeToWin.won).toBe(2);
+    expect(internet.timeToWin.buckets.reduce((sum, entry) => sum + entry.total, 0)).toBe(2);
+    // Both were moved by a person right away (the seeds' stage changes).
+    expect(internet.firstResponse).toEqual({
+      leads: 2,
+      medianHours: 0,
+      withinHour: 2,
+      withinDay: 2,
+      never: 0,
+    });
     expect(internet.commission?.earnedMinor.current).toBe(2500);
     expect(internet.statuses.payment).toEqual(expect.arrayContaining([{ key: 'paid', total: 1 }]));
     expect(internet.statuses.commission).toEqual(

@@ -831,13 +831,38 @@ describe('Ask AI panel', () => {
 
     const link = await screen.findByRole('link', { name: 'Avery Example (MS-101)' });
     expect(link.getAttribute('href')).toBe(`/w/canadawide/leads/${LEAD_ID}`);
-    expect(screen.getByText('Sources checked')).toBeTruthy();
+    expect(screen.getByText('Sources checked (', { exact: false })).toBeTruthy();
 
     const answer = screen.getByText(/https:\/\/evil\.example\/steal/);
     expect(answer.closest('a')).toBeNull();
     expect(screen.queryByRole('link', { name: /evil\.example/ })).toBeNull();
     const log = screen.getByRole('log', { name: 'Conversation' });
     expect(log.querySelectorAll('a[href^="http"]').length).toBe(0);
+  });
+
+  it('shows the blocks a turn sends under the answer, in the panel', async () => {
+    mocks.askAiAssistant.mockImplementation(() =>
+      streamOf([
+        { type: 'text', text: 'Leads grew this month.' },
+        {
+          type: 'blocks',
+          blocks: [
+            {
+              kind: 'stats',
+              title: 'Last 30 days',
+              tiles: [{ label: 'New leads', value: 40, previous: 32 }],
+            },
+          ],
+        },
+        { type: 'done' },
+      ]),
+    );
+    render(<Harness />);
+    await openPanel();
+    ask('How did the month go?');
+    const block = await screen.findByRole('region', { name: 'Last 30 days' });
+    expect(block.textContent).toContain('New leads');
+    expect(block.textContent).toContain('+8 vs before');
   });
 
   it('stops a streaming answer by aborting its signal', async () => {

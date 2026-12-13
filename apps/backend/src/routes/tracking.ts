@@ -12,6 +12,8 @@ import {
   createTrackedChangeRequestSchema,
   finalizeUploadRequestSchema,
   trackingCodeRequestSchema,
+  trackingOrderLinkRequestSchema,
+  trackingOrderVerifyRequestSchema,
   trackingReferenceSchema,
   trackingUploadIntentRequestSchema,
   trackingVerifyRequestSchema,
@@ -21,7 +23,6 @@ import { z } from 'zod';
 import { createDocumentServiceFromEnv } from '../documents/factory.js';
 import type { DocumentService } from '../documents/service.js';
 import { sendDomainError } from '../http/domain-errors.js';
-import { logRequestError } from '../http/logger.js';
 import { sendWebsiteError } from '../http/website-errors.js';
 import { customerEmailEnvironmentFromEnv } from '../email/senders.js';
 import {
@@ -219,23 +220,101 @@ export function createTrackingRouter(dependencies: TrackingRouteDependencies): R
     }
   }
 
+  router.post('/tracking/order-links/redeem', ...guard, limited, async (req, res) => {
+    if (secret === undefined) {
+      sendDomainError(res, req.id, 'feature_not_ready', 409);
+      return;
+    }
+    const body = trackingOrderLinkRequestSchema.safeParse(req.body);
+    if (!body.success) {
+      sendDomainError(res, req.id, 'order_link_invalid', 404);
+      return;
+    }
+    try {
+      const ctx = websiteContext(req);
+      const rate = await allowed(
+        `tracking-link:visitor:${ctx.workspaceId}:${websiteVisitorKey(req)}`,
+        VERIFICATIONS_PER_VISITOR,
+      );
+      if (!rate.allowed) {
+        sendWebsiteError(res, req.id, 'rate_limited', 429, {
+          'retry-after': String(rate.retryAfterSeconds),
+        });
+        return;
+      }
+      const opened = await tracking.redeemOrderLink(
+        { workspaceId: ctx.workspaceId, actorId: ctx.credentialId },
+        body.data.token,
+      );
+      if (!opened) {
+        sendDomainError(res, req.id, 'order_link_invalid', 404);
+        return;
+      }
+      const existing = tracking.identify(req.get('x-customer-grant'), ctx.workspaceId);
+      const openedIdentity = tracking.identify(opened.grant.token, ctx.workspaceId);
+      res.status(200).json({
+        ...opened,
+        ...(existing && !existing.leadId && existing.emailHash === openedIdentity?.emailHash
+          ? { keepCurrentGrant: true }
+          : {}),
+        requestId: req.id,
+      });
+    } catch (error) {
+      failRequest(req, res, '/api/v1/website/tracking/order-links/redeem', error);
+    }
+  });
+
+  /** An upgrade can use the email sealed in its own order-only grant. */
+  async function upgradeEmail(req: Request, res: Response): Promise<string | undefined> {
+    const verified = identity(req, res);
+    if (!verified) return undefined;
+    if (!verified.leadId) {
+      sendDomainError(res, req.id, 'order_not_found', 404);
+      return undefined;
+    }
+    const lead = await trackedLead(req, res, verified);
+    return lead ? verified.normalizedEmail : undefined;
+  }
+
   router.post(
-    '/tracking/code',
+    ['/tracking/code', '/tracking/orders/:reference/code'],
     ...guard,
     requireHumanProof(auth, 'tracking-request'),
     limited,
     async (req, res) => {
       const startedAt = Date.now();
-      const body = trackingCodeRequestSchema.safeParse(req.body);
-      if (!body.success) {
-        sendDomainError(res, req.id, 'validation_error', 400);
-        return;
-      }
+      const upgrade = req.params['reference'] !== undefined;
       const ctx = websiteContext(req);
+      const route = upgrade
+        ? '/api/v1/website/tracking/orders/:reference/code'
+        : '/api/v1/website/tracking/code';
       try {
+        let email: string;
+        if (upgrade) {
+          if (
+            !z
+              .object({})
+              .strict()
+              .safeParse(req.body ?? {}).success
+          ) {
+            sendDomainError(res, req.id, 'validation_error', 400);
+            return;
+          }
+          const currentEmail = await upgradeEmail(req, res);
+          if (!currentEmail) return;
+          email = currentEmail;
+        } else {
+          const body = trackingCodeRequestSchema.safeParse(req.body);
+          if (!body.success) {
+            sendDomainError(res, req.id, 'validation_error', 400);
+            return;
+          }
+          email = body.data.email;
+        }
+        let outcome: 'queued' | 'no_orders' | 'off' = 'off';
         if (secret !== undefined) {
-          const normalizedEmail = normalizeTrackingEmail(body.data.email);
-          // Both buckets count every request, whether or not the email has orders.
+          const normalizedEmail = normalizeTrackingEmail(email);
+          // The original and upgrade paths share the per-email and visitor budgets.
           const [byEmail, byVisitor] = await Promise.all([
             allowed(
               emailRateBucket(secret, ctx.workspaceId, normalizedEmail, 'code'),
@@ -246,60 +325,74 @@ export function createTrackingRouter(dependencies: TrackingRouteDependencies): R
               CODE_REQUESTS_PER_VISITOR,
             ),
           ]);
-          if (byEmail.allowed && byVisitor.allowed) {
-            // Not awaited past the floor: a known email's lock and writes, or
-            // a slow database, must not make its answer later than an
-            // unknown email's. A failure is logged by code, never surfaced.
-            void tracking
-              .requestCode({
-                workspaceId: ctx.workspaceId,
-                actorId: ctx.credentialId,
-                email: body.data.email,
-              })
-              .catch(() =>
-                logRequestError({
-                  requestId: req.id,
-                  workspaceId: ctx.workspaceId,
-                  route: '/api/v1/website/tracking/code',
-                  code: 'tracking_code_request_failed',
-                  flag: 'not_retryable',
-                }),
-              );
+          if (!byEmail.allowed || !byVisitor.allowed) {
+            const retryAfter = byEmail.allowed
+              ? byVisitor.retryAfterSeconds
+              : byEmail.retryAfterSeconds;
+            sendWebsiteError(res, req.id, 'rate_limited', 429, {
+              'retry-after': String(retryAfter),
+            });
+            return;
           }
+          outcome = await tracking.requestCode({
+            workspaceId: ctx.workspaceId,
+            actorId: ctx.credentialId,
+            email,
+          });
         }
-      } catch {
-        logRequestError({
+        // The answer says whether the email has orders (an owner decision of
+        // December 2026: the site tells the customer), so it need not hide
+        // its timing; the floor stays as a brake on rapid probing.
+        const remaining = startedAt + minLatencyMs - Date.now();
+        if (remaining > 0) await sleep(remaining);
+        res.status(200).json({
+          status: outcome === 'no_orders' ? 'no_orders' : 'code_sent',
           requestId: req.id,
-          workspaceId: ctx.workspaceId,
-          route: '/api/v1/website/tracking/code',
-          code: 'tracking_code_limit_failed',
-          flag: 'not_retryable',
         });
+      } catch (error) {
+        failRequest(req, res, route, error);
       }
-      const remaining = startedAt + minLatencyMs - Date.now();
-      if (remaining > 0) await sleep(remaining);
-      res.status(200).json({ status: 'code_sent', requestId: req.id });
     },
   );
 
   router.post(
-    '/tracking/verify',
+    ['/tracking/verify', '/tracking/orders/:reference/verify'],
     ...guard,
     requireHumanProof(auth, 'tracking-verify'),
     limited,
     async (req, res) => {
-      const body = trackingVerifyRequestSchema.safeParse(req.body);
-      if (!body.success) {
-        sendDomainError(res, req.id, 'validation_error', 400);
-        return;
-      }
+      const upgrade = req.params['reference'] !== undefined;
+      const route = upgrade
+        ? '/api/v1/website/tracking/orders/:reference/verify'
+        : '/api/v1/website/tracking/verify';
       if (secret === undefined) {
         sendDomainError(res, req.id, 'feature_not_ready', 409);
         return;
       }
       try {
+        let email: string;
+        let code: string;
+        if (upgrade) {
+          const body = trackingOrderVerifyRequestSchema.safeParse(req.body);
+          if (!body.success) {
+            sendDomainError(res, req.id, 'validation_error', 400);
+            return;
+          }
+          const currentEmail = await upgradeEmail(req, res);
+          if (!currentEmail) return;
+          email = currentEmail;
+          code = body.data.code;
+        } else {
+          const body = trackingVerifyRequestSchema.safeParse(req.body);
+          if (!body.success) {
+            sendDomainError(res, req.id, 'validation_error', 400);
+            return;
+          }
+          ({ email, code } = body.data);
+        }
+
         const ctx = websiteContext(req);
-        const normalizedEmail = normalizeTrackingEmail(body.data.email);
+        const normalizedEmail = normalizeTrackingEmail(email);
         const byEmail = await allowed(
           emailRateBucket(secret, ctx.workspaceId, normalizedEmail, 'verify'),
           TRACKING_VERIFICATIONS_PER_EMAIL,
@@ -332,17 +425,21 @@ export function createTrackingRouter(dependencies: TrackingRouteDependencies): R
         const outcome = await tracking.verifyCode({
           workspaceId: ctx.workspaceId,
           actorId: ctx.credentialId,
-          email: body.data.email,
-          code: body.data.code,
+          email,
+          code,
         });
         if (outcome.status === 'verified') {
-          res.status(200).json({ grant: outcome.grant, requestId: req.id });
+          res.status(200).json({
+            grant: outcome.grant,
+            ...(upgrade ? { email: normalizedEmail } : {}),
+            requestId: req.id,
+          });
           return;
         }
         // One answer for every other outcome: a guesser never learns how it ended.
         sendDomainError(res, req.id, 'tracking_challenge_invalid', 400);
       } catch (error) {
-        failRequest(req, res, '/api/v1/website/tracking/verify', error);
+        failRequest(req, res, route, error);
       }
     },
   );
@@ -371,15 +468,19 @@ export function createTrackingRouter(dependencies: TrackingRouteDependencies): R
       return;
     }
     try {
-      if (!(await writeAllowed(req, res, verified))) return;
+      // A confirmation-link session may ask for changes to its one order:
+      // trackedLead holds it to that order, and staff decide every request
+      // (an owner decision of December 2026; until then it needed a code).
       const lead = await trackedLead(req, res, verified);
       if (!lead) return;
+      if (!(await writeAllowed(req, res, verified))) return;
       const ctx = websiteContext(req);
       const outcome = await changeRequests.requestChange({
         workspaceId: ctx.workspaceId,
         actorId: ctx.credentialId,
         requestId: req.id,
         leadId: lead.leadId,
+        normalizedEmail: verified.normalizedEmail,
         fields: body.data.fields,
         now: new Date(),
       });
@@ -450,6 +551,9 @@ export function createTrackingRouter(dependencies: TrackingRouteDependencies): R
           case 'too_many_open':
             sendWebsiteError(res, req.id, 'rate_limited', 429, { 'retry-after': '60' });
             return;
+          case 'unsupported_type':
+            sendDomainError(res, req.id, 'validation_error', 400);
+            return;
         }
       } catch (error) {
         failRequest(req, res, '/api/v1/website/tracking/orders/:reference/uploads/intents', error);
@@ -487,6 +591,7 @@ export function createTrackingRouter(dependencies: TrackingRouteDependencies): R
           workspaceId: ctx.workspaceId,
           actorId: ctx.credentialId,
           leadId: lead.leadId,
+          normalizedEmail: verified.normalizedEmail,
           fileId: uploadId.data,
         });
         if (!held) {
@@ -525,6 +630,7 @@ export function createTrackingRouter(dependencies: TrackingRouteDependencies): R
           actorId: ctx.credentialId,
           requestId: req.id,
           leadId: lead.leadId,
+          normalizedEmail: verified.normalizedEmail,
           fileId: uploadId.data,
           now: new Date(),
         });

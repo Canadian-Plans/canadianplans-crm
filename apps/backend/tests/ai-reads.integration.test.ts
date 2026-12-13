@@ -19,7 +19,11 @@ import {
   type TenantTransaction,
 } from '@canadian-plans/db';
 import { applyMigrations } from '@canadian-plans/db/migrations';
-import { setTestRuntimePassword, TEST_RUNTIME_PASSWORD } from '@canadian-plans/db/test-helpers';
+import {
+  getDisposableTestDatabaseUrl,
+  setTestRuntimePassword,
+  TEST_RUNTIME_PASSWORD,
+} from '@canadian-plans/db/test-helpers';
 import { z } from 'zod';
 
 import { TurnBudget } from '../src/ai/limits.js';
@@ -35,22 +39,6 @@ import {
 } from '../src/ai/windows.js';
 import { DatabaseReportStore } from '../src/reports/store.js';
 import type { StaffAccessSnapshot } from '../src/staff/authorization.js';
-
-function getDisposableTestDatabaseUrl(): string | undefined {
-  const migrationUrl = process.env.TEST_MIGRATION_DATABASE_URL;
-  const destructiveTestsEnabled = process.env.DB_TEST_ALLOW_DESTRUCTIVE === '1';
-  if (!migrationUrl && !destructiveTestsEnabled && !process.env.CI) return undefined;
-  if (!migrationUrl || !destructiveTestsEnabled) {
-    throw new Error(
-      'Database integration tests require TEST_MIGRATION_DATABASE_URL and DB_TEST_ALLOW_DESTRUCTIVE=1 together.',
-    );
-  }
-  const databaseName = decodeURIComponent(new URL(migrationUrl).pathname.slice(1));
-  if (!databaseName.endsWith('_test')) {
-    throw new Error('TEST_MIGRATION_DATABASE_URL must name a disposable database ending in _test.');
-  }
-  return migrationUrl;
-}
 
 const migrationUrl = getDisposableTestDatabaseUrl();
 const databaseTest = migrationUrl ? describe : describe.skip;
@@ -885,6 +873,41 @@ databaseTest('the assistant’s database reads (ai/read-service)', () => {
         leadId: 'ffffffff-ffff-4fff-8fff-ffffffffffff',
       }),
     ).toBe(undefined);
+  });
+
+  test('findLeads counts leads received within a date range (UTC days)', async () => {
+    const all = await reads.findLeads(scopeA, { limit: 10, offset: 0 });
+    expect(all.total).toBeLessThanOrEqual(10);
+    const dayOf = (value: unknown) => new Date(String(value)).toISOString().slice(0, 10);
+    const days = all.rows.map((row) => dayOf(row.created_at)).sort();
+    const first = days[0];
+    const last = days[days.length - 1];
+    if (first === undefined || last === undefined) throw new Error('site A has no leads');
+
+    const sameDay = await reads.findLeads(scopeA, {
+      createdFrom: first,
+      createdTo: first,
+      limit: 10,
+      offset: 0,
+    });
+    expect(sameDay.total).toBe(days.filter((day) => day === first).length);
+
+    const whole = await reads.findLeads(scopeA, {
+      createdFrom: first,
+      createdTo: last,
+      limit: 10,
+      offset: 0,
+    });
+    expect(whole.total).toBe(all.total);
+
+    const after = new Date(`${last}T00:00:00Z`);
+    after.setUTCDate(after.getUTCDate() + 1);
+    const none = await reads.findLeads(scopeA, {
+      createdFrom: after.toISOString().slice(0, 10),
+      limit: 10,
+      offset: 0,
+    });
+    expect(none.total).toBe(0);
   });
 
   test('findLeads ignores the archive unless it was asked for', async () => {

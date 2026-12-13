@@ -14,6 +14,12 @@ import { isoDateTimeSchema, requestIdSchema } from './common';
  * every family file can use it.
  */
 
+export const APPLICATION_EMAIL_TEMPLATES = [
+  'application_received',
+  'application_rejected',
+] as const;
+export type ApplicationEmailTemplate = (typeof APPLICATION_EMAIL_TEMPLATES)[number];
+
 /** The mails a site can send, in Settings → Email order. */
 export const CUSTOMER_EMAIL_TEMPLATES = [
   'tracking_code',
@@ -25,6 +31,7 @@ export const CUSTOMER_EMAIL_TEMPLATES = [
   'sim_number_ready',
   'change_approved',
   'change_rejected',
+  ...APPLICATION_EMAIL_TEMPLATES,
 ] as const;
 export const customerEmailTemplateSchema = z.enum(CUSTOMER_EMAIL_TEMPLATES);
 export type CustomerEmailTemplate = z.infer<typeof customerEmailTemplateSchema>;
@@ -32,7 +39,7 @@ export type CustomerEmailTemplate = z.infer<typeof customerEmailTemplateSchema>;
 /** A site-made template's key (Settings → Email "New template"): `tpl_` and 16 of `[a-z0-9]`. */
 export const SITE_TEMPLATE_KEY_PATTERN = /^tpl_[a-z0-9]{16}$/;
 export const siteTemplateKeySchema = z.string().regex(SITE_TEMPLATE_KEY_PATTERN);
-/** Any template's key: one of the nine built-ins or a site-made one. */
+/** Any template's key: one of the built-ins or a site-made one. */
 export const emailTemplateKeySchema = z.union([customerEmailTemplateSchema, siteTemplateKeySchema]);
 export type EmailTemplateKey = z.infer<typeof emailTemplateKeySchema>;
 
@@ -61,17 +68,31 @@ export const CUSTOMER_EMAIL_TEMPLATE_LABELS: Readonly<Record<CustomerEmailTempla
   sim_number_ready: 'SIM number ready',
   change_approved: 'Change approved',
   change_rejected: 'Change rejected',
+  application_received: 'Application received',
+  application_rejected: 'Application rejected',
 };
 
 /**
  * The mails sent whenever their moment comes, never through an automation
  * rule: the tracking code answers the customer's own request, and the two
- * change decisions answer the change request they sent from `/track`.
+ * change decisions answer the change request they sent from `/track`. Hiring
+ * emails acknowledge submission and notify the applicant of a rejection.
  */
 export const ALWAYS_SENT_TEMPLATES: readonly CustomerEmailTemplate[] = [
   'tracking_code',
   'change_approved',
   'change_rejected',
+  ...APPLICATION_EMAIL_TEMPLATES,
+];
+
+/**
+ * The mails that are not about a lead: the tracking code (a customer's
+ * access) and the emails to a job applicant (an application is not a
+ * lead). An automation never sends them and they take no lead fill-in.
+ */
+export const NON_LEAD_TEMPLATES: readonly CustomerEmailTemplate[] = [
+  'tracking_code',
+  ...APPLICATION_EMAIL_TEMPLATES,
 ];
 
 /** What a template may write in braces (`{first name}`), as the owner types it. */
@@ -87,6 +108,7 @@ export const EMAIL_FILL_IN_KEYS = [
   'tracking link',
   'order number',
   'code',
+  'job title',
 ] as const;
 export type EmailFillInKey = (typeof EMAIL_FILL_IN_KEYS)[number];
 
@@ -105,7 +127,7 @@ export interface EmailFillIn {
 const ALL_TEMPLATES: readonly CustomerEmailTemplate[] = CUSTOMER_EMAIL_TEMPLATES;
 /** Every mail about an order; the tracking code mail is about the customer's access, not an order. */
 const ORDER_TEMPLATES: readonly CustomerEmailTemplate[] = ALL_TEMPLATES.filter(
-  (template) => template !== 'tracking_code',
+  (template) => !NON_LEAD_TEMPLATES.includes(template),
 );
 /**
  * The order mails that may name the plan, its price and the last name. The
@@ -117,7 +139,11 @@ const ORDER_DETAIL_TEMPLATES: readonly CustomerEmailTemplate[] = ORDER_TEMPLATES
 );
 
 export const emailFillIns: readonly EmailFillIn[] = [
-  { key: 'first name', hint: 'The customer’s first name', templates: ORDER_TEMPLATES },
+  {
+    key: 'first name',
+    hint: 'The customer’s first name',
+    templates: [...ORDER_TEMPLATES, ...APPLICATION_EMAIL_TEMPLATES],
+  },
   { key: 'last name', hint: 'The customer’s last name', templates: ORDER_DETAIL_TEMPLATES },
   { key: 'site name', hint: 'The site’s name, as its emails sign', templates: ALL_TEMPLATES },
   { key: 'plan', hint: 'The name of the plan ordered', templates: ORDER_DETAIL_TEMPLATES },
@@ -136,6 +162,11 @@ export const emailFillIns: readonly EmailFillIn[] = [
   },
   { key: 'order number', hint: 'The order number, such as MS-1042', templates: ORDER_TEMPLATES },
   { key: 'code', hint: 'The customer’s one-time tracking code', templates: ['tracking_code'] },
+  {
+    key: 'job title',
+    hint: 'The job applied for, or “General application”',
+    templates: APPLICATION_EMAIL_TEMPLATES,
+  },
 ];
 
 /**
@@ -144,7 +175,9 @@ export const emailFillIns: readonly EmailFillIn[] = [
  */
 export function fillInsForTemplate(template: EmailTemplateKey): readonly EmailFillInKey[] {
   const builtIn = customerEmailTemplateSchema.safeParse(template);
-  if (!builtIn.success) return EMAIL_FILL_IN_KEYS.filter((key) => key !== 'code');
+  if (!builtIn.success) {
+    return EMAIL_FILL_IN_KEYS.filter((key) => key !== 'code' && key !== 'job title');
+  }
   return emailFillIns
     .filter((fillIn) => fillIn.templates.includes(builtIn.data))
     .map((fillIn) => fillIn.key);
@@ -301,6 +334,38 @@ export const staffNotificationJobPayloadSchema = z
 export type StaffNotificationJobPayload = z.infer<typeof staffNotificationJobPayloadSchema>;
 
 /**
+ * The outbox job that emails a staff invitation: the site, the roles, who
+ * invited, and a link to /join (or /login when the address already signs in).
+ * Queued in the same transaction as the invitation, and again on each resend.
+ */
+export const STAFF_INVITATION_JOB_TYPE = 'staff_invitation_email';
+
+/**
+ * The payload of a `staff_invitation_email` job (payload version 1). It
+ * carries the address, as an invitee has no member record to read it from;
+ * the address is scrubbed when the job ends.
+ */
+export const staffInvitationJobPayloadSchema = z
+  .object({
+    payloadVersion: z.literal(1),
+    membershipId: z.uuid(),
+    toAddress: z.email(),
+    siteName: z.string().min(1).max(100),
+    roles: z.array(z.string().min(1).max(40)).min(1).max(10),
+    inviterName: z.string().min(1).max(80).nullable(),
+    hasAccount: z.boolean(),
+    expiresAt: isoDateTimeSchema,
+  })
+  .strict();
+export type StaffInvitationJobPayload = z.infer<typeof staffInvitationJobPayloadSchema>;
+
+/** What a `staff_invitation_email` job keeps once it ends: no address. */
+export const staffInvitationScrubbedPayloadSchema = staffInvitationJobPayloadSchema.omit({
+  toAddress: true,
+});
+export type StaffInvitationScrubbedPayload = z.infer<typeof staffInvitationScrubbedPayloadSchema>;
+
+/**
  * A site's email settings (`app.email_settings`, Settings → Email): who its
  * mails come from and how they look. `replyTo`, `logoUrl` and `siteUrl` are
  * null when left empty. `accentColor` colours the status pill of the `hero`
@@ -346,6 +411,52 @@ export const emailSettingsResponseSchema = z.object({
 });
 export type EmailSettingsResponse = z.infer<typeof emailSettingsResponseSchema>;
 
+/** How a customer mail went, as the delivery list and its counters name it. */
+export const EMAIL_MESSAGE_STATUSES = [
+  'queued',
+  'sent',
+  'delivered',
+  'bounced',
+  'complained',
+  'failed',
+  'uncertain',
+] as const;
+export const emailMessageStatusSchema = z.enum(EMAIL_MESSAGE_STATUSES);
+export type EmailMessageStatus = z.infer<typeof emailMessageStatusSchema>;
+
+/** One customer mail in the delivery list: never an address, subject or body. */
+export const emailDeliveryRowSchema = z.object({
+  messageId: z.string(),
+  template: z.string(),
+  status: emailMessageStatusSchema,
+  providerId: z.string().nullable(),
+  lastErrorCode: z.string().nullable(),
+  createdAt: isoDateTimeSchema,
+  updatedAt: isoDateTimeSchema,
+});
+export type EmailDeliveryRow = z.infer<typeof emailDeliveryRowSchema>;
+
+/**
+ * The delivery counters, one per outcome and never collapsed into ok/error:
+ * `queued` mail has not been handed to the provider yet, `failed` includes
+ * bounced and complained mail, `uncertain` waits for staff.
+ */
+export const emailDeliverySummarySchema = z.object({
+  queued: z.int().min(0),
+  sent: z.int().min(0),
+  delivered: z.int().min(0),
+  failed: z.int().min(0),
+  uncertain: z.int().min(0),
+});
+export type EmailDeliverySummary = z.infer<typeof emailDeliverySummarySchema>;
+
+/** `GET …/email/staff/workspaces/{workspaceId}/delivery`: the newest 200 mails and the counters. */
+export const emailDeliveryResponseSchema = z.object({
+  messages: z.array(emailDeliveryRowSchema).max(200),
+  summary: emailDeliverySummarySchema,
+});
+export type EmailDeliveryResponse = z.infer<typeof emailDeliveryResponseSchema>;
+
 /** One template as the site has it; `version` 0 is the starter text, never saved. */
 export const emailTemplateSchema = z.object({
   key: customerEmailTemplateSchema,
@@ -386,7 +497,7 @@ export const listEmailTemplatesQuerySchema = z
 export type ListEmailTemplatesQuery = z.infer<typeof listEmailTemplatesQuerySchema>;
 
 /**
- * `GET …/email/templates`: the nine built-ins, then the site's own that are
+ * `GET …/email/templates`: the built-ins, then the site's own that are
  * not archived (at most `EMAIL_TEMPLATE_MAX_SITE_MADE`), by name; or a page
  * of the archived ones. `nextBefore` pages the archived list; null otherwise.
  */

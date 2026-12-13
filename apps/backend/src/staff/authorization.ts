@@ -39,6 +39,11 @@ const actionNames = tuple(
   // gets only what the list shows their role: no contact, form or order
   // column) and, as a deny, takes it away (owner, 11 Nov 2026).
   'lead.export',
+  // Hiring: the site's job posts and the applications its careers page sends
+  // (CVs, voice notes, applicants' contact details). The owner and the Hiring
+  // role have it; no individual permission grants it (owner, 9 Dec 2026; the
+  // Hiring role, 13 Dec 2026).
+  'hiring.manage',
 );
 
 export type StaffAction = (typeof actionNames)[number];
@@ -53,6 +58,8 @@ const roleActions = {
   finance: actions('workspace.read', 'financial.read', 'invoice.approve', 'lead.export'),
   content: actions('workspace.read'),
   viewer: actions('workspace.read'),
+  // Job posts and applicants only: no lead, contact, order or money.
+  hiring: actions('workspace.read', 'hiring.manage'),
 } satisfies Record<StaffRoleName, ReadonlySet<StaffAction>>;
 
 /** The actions each individual permission allows or denies; `bulk_export` covers every export. */

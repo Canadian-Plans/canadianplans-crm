@@ -1,8 +1,8 @@
 # Canadian Plans CRM: state of this repository
 
 Written 2026-11-12, when the repository was created, and updated
-2026-11-19, when it was brought up to date with the GT Sales CRM. Keep it
-current.
+2026-11-19 and 2026-12-13, when it was brought up to date with the GT Sales
+CRM. Keep it current.
 
 ## Where this came from
 
@@ -119,6 +119,50 @@ Kept as they are here: this repository's browser-tab and home-screen icons
 (GT Sales' own icons were not brought), the SIM order's removed delivery
 letter link, the `sim_order` form's `currentCountry`, and this page.
 
+## Brought up to date with GT Sales (2026-12-13)
+
+Everything GT Sales merged after `cbca61c` (the last change carried across on
+2026-11-20, PR 80), up to `357ad59` (PR 147), came across the same way: GT
+Sales at both commits renamed, and the difference applied here as a
+three-way merge, so the changes made here since (the order's IP address and
+country, the website contact inbox, the storefront landing paths) were kept.
+What came across:
+
+- **Audit fixes (GT Sales PRs 81 to 116):** one current document per lead and
+  type, every storage copy of a deleted document tracked until gone, site keys
+  limited to the lead types they may send (Settings → Integrations), an
+  order dated by its submission, older restricted drafts erased like new
+  ones, safer contact saves, the leads search kept out of URLs, more than 200
+  active tasks, Ask AI turn and history fixes, Toronto calendar days in web
+  traffic, the split lead and staff modules, and docs/ARCHITECTURE.md.
+- **Documents and change requests (PRs 118 to 120):** customers' uploads on
+  the lead's Files tab for approval, and a change request's documents
+  approved in the same step.
+- **Admin (PRs 121, 122, 140, 141):** Sonner toasts, a shorter Ask AI
+  composer, Ask AI answer blocks (lead lists, figures, rankings) and lead
+  counts by date range, and leads, dashboard and layout improvements.
+- **Tracking (PRs 129 to 131):** tourist passports required, one-click
+  tracking scoped to one order through an order link, a clear answer when an
+  email has no orders, and changes requested from a confirmation link.
+- **Hiring (PRs 132 to 138, 145, 146):** job posts and careers applications,
+  the application in the record panel and as a full page, a CV preview, the
+  rejection email, hiring emails on the Automations page, M4A voice notes, and
+  a `hiring` role that opens the Hiring page.
+- **Team (PRs 144, 145, 147):** staff invitations by email with a `/join`
+  page and a one-time code, owners editing members' roles, and each member
+  seeing only the pages their roles can use.
+- **Reliability (PR 139):** the backend restarts itself when its database
+  link stays frozen (`DB_WATCHDOG`, docs/ENV.md).
+
+Not brought: GT Sales' move of its admin from Vercel to Coolify (PRs 142,
+143 and `357ad59`). This admin stays on Vercel.
+
+GT Sales' migrations `0042` to `0056` are **`0044` to `0058` here**, renumbered
+after this repository's own `0042` and `0043`: `0044` also keeps `0043`'s
+guard on the order's IP address and country, and `0050` (GT Sales' `0048`,
+the Get Canada Sim mirror) creates its trigger only where `0041` is applied,
+so it does nothing here. None of them is applied yet (item 7).
+
 ## The deployment (set up 2026-11-12)
 
 | Part     | Where                                                                                                                                                                                                                                                       |
@@ -187,7 +231,13 @@ storefront's pre-arrival form sends.
    (Settings → Email).
 6. **The intake check** (`INTAKE_CHECK_WORKSPACE_ID`) and the AI assistant are
    off.
-7. **Migrations `0000` to `0040`, `0042` and `0043` are applied; `0041` is skipped.** `0034` to `0037` (Ask AI's saved chat,
+7. **Migrations `0044` to `0058` (the 2026-12-13 update) are not applied yet.**
+   Apply them before this update's backend is deployed, each file in one
+   transaction with its tracker row, as for `0042` and `0043`, except `0049`
+   (one current document per lead and type): apply it after the deploy, once
+   the check in docs/RUNBOOKS/database.md ("One current document") returns no
+   rows. `0050` may be applied or left out; here it changes nothing.
+   **Migrations `0000` to `0040`, `0042` and `0043` are applied; `0041` is skipped.** `0034` to `0037` (Ask AI's saved chat,
    its sweep and its effort level), `0038` (plain tasks: a task's lead may be
    empty) and `0039` (`0039_ai_chat_erasure`: a customer's erasure reaches Ask
    AI's saved chats, and the chats of people gone from a site are deleted)

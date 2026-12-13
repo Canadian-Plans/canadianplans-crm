@@ -13,7 +13,11 @@ import {
   type EmailDeliveryRecorder,
   type JobHandlerRegistry,
 } from '@canadian-plans/jobs';
-import { STAFF_NOTIFICATION_JOB_TYPE, TRACKING_CODE_JOB_TYPE } from '@canadian-plans/contracts';
+import {
+  STAFF_INVITATION_JOB_TYPE,
+  STAFF_NOTIFICATION_JOB_TYPE,
+  TRACKING_CODE_JOB_TYPE,
+} from '@canadian-plans/contracts';
 import { z } from 'zod';
 
 import {
@@ -30,6 +34,7 @@ import {
   WEBSITE_CONTACT_JOB_TYPE,
 } from '../email/website-contact.js';
 import { loadMachineRegistryOrDenyAll, type MachineRegistry } from '../machines/registry.js';
+import { createStaffInvitationHandler } from '../staff/invitation-email.js';
 import { createTrackingCodeHandler } from '../tracking/delivery.js';
 import { loadTrackingSecret } from '../tracking/secrets.js';
 
@@ -230,6 +235,15 @@ export function createOutboxJobHandlers(
   handlers.set(
     WEBSITE_CONTACT_JOB_TYPE,
     createWebsiteContactEmailHandler({ email, delivery, eligibility, env }),
+  );
+  handlers.set(
+    STAFF_INVITATION_JOB_TYPE,
+    createStaffInvitationHandler({
+      email,
+      eligibility,
+      delivery,
+      environment: staffNotificationEnvironmentFromEnv(env),
+    }),
   );
   return handlers;
 }

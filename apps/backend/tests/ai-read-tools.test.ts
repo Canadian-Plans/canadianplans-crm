@@ -103,6 +103,10 @@ function figures(): AnalyticsFigures {
     trend: [],
     stages: [{ leadType: 'sim_order', stage: 'pending', total: 6 }],
     sources: [{ key: `utm:${INJECTION}`, total: 4 }],
+    cities: [],
+    sourceSales: [],
+    timeToWin: { won: 0, medianDays: null, buckets: [] },
+    firstResponse: { leads: 0, medianHours: null, withinHour: 0, withinDay: 0, never: 0 },
     partners: [],
     mix: { plans: [{ planId: plan.id, name: 'Unlimited', total: 3 }], delivery: [], leadTypes: [] },
     statuses: { payment: [{ key: 'paid', total: 2 }], commission: [] },
@@ -221,7 +225,13 @@ function stores(overrides: Partial<WideReadStores> = {}): WideReadStores {
         total: 4,
       })),
     },
-    deliverySummary: vi.fn(async () => ({ sent: 5, delivered: 4, failed: 1, uncertain: 0 })),
+    deliverySummary: vi.fn(async () => ({
+      queued: 2,
+      sent: 5,
+      delivered: 4,
+      failed: 1,
+      uncertain: 0,
+    })),
     jobs: {
       listActive: vi.fn(async () => ({
         jobs: [
@@ -488,7 +498,13 @@ describe('documents review queue (D1)', () => {
 describe('sent mail and delivery (M3, M4)', () => {
   it('lists template or subject, status and lead, never a body or a reply’s words', async () => {
     const { data, text } = await call(leadsMember, 'listSentMail');
-    expect(data['delivery']).toEqual({ sent: 5, delivered: 4, failed: 1, uncertain: 0 });
+    expect(data['delivery']).toEqual({
+      queued: 2,
+      sent: 5,
+      delivered: 4,
+      failed: 1,
+      uncertain: 0,
+    });
     const mails = data['mails'] as Record<string, unknown>[];
     expect(mails).toHaveLength(3);
     expect(mails[0]).toMatchObject({

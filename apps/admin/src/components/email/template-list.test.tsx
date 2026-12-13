@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  ALWAYS_SENT_TEMPLATES,
   BUILT_IN_AUTOMATIONS,
   CUSTOMER_EMAIL_TEMPLATES,
   emailTemplateLabel,
@@ -50,10 +51,10 @@ function row(label: string) {
 }
 
 describe('TemplateList', () => {
-  it('lists the nine built-in emails and site-made templates by label, with no on/off switch', () => {
+  it('lists the built-in emails and site-made templates by label, with no on/off switch', () => {
     render(<TemplateList workspaceSlug="canadawide" templates={templates} onEdit={vi.fn()} />);
     const list = screen.getByRole('list', { name: 'Emails' });
-    expect(within(list).getAllByRole('listitem')).toHaveLength(10);
+    expect(within(list).getAllByRole('listitem')).toHaveLength(CUSTOMER_EMAIL_TEMPLATES.length + 1);
     for (const label of [
       'Tracking code',
       'Order received',
@@ -64,6 +65,8 @@ describe('TemplateList', () => {
       'SIM number ready',
       'Change approved',
       'Change rejected',
+      'Application received',
+      'Application rejected',
       'Site note',
     ]) {
       expect(within(list).getByRole('heading', { name: label })).toBeTruthy();
@@ -121,12 +124,14 @@ describe('TemplateList', () => {
     expect(within(row('SIM number ready')).queryByRole('link')).toBeNull();
   });
 
-  it('says when the three always-sent emails go out, with no rule and no switch', () => {
+  it('says when the always-sent emails go out, with no rule and no switch', () => {
     render(<TemplateList workspaceSlug="canadawide" templates={templates} onEdit={vi.fn()} />);
     const lines: Record<string, string> = {
       'Tracking code': 'Always sent: when a customer asks for a code on the tracking page',
       'Change approved': "Always sent: when staff approve a customer's change request",
       'Change rejected': "Always sent: when staff reject a customer's change request",
+      'Application received': 'Always sent: when someone submits a job application',
+      'Application rejected': 'Always sent: when staff move an application to Rejected',
     };
     for (const [label, line] of Object.entries(lines)) {
       expect(within(row(label)).getByText(line)).toBeTruthy();
@@ -136,7 +141,7 @@ describe('TemplateList', () => {
     expect(screen.queryByText(/coming next/)).toBeNull();
     // The emails a rule sends do not claim to be always sent.
     expect(within(row('Dispatched')).queryByText(/Always sent/)).toBeNull();
-    expect(screen.getAllByText(/^Always sent:/)).toHaveLength(3);
+    expect(screen.getAllByText(/^Always sent:/)).toHaveLength(ALWAYS_SENT_TEMPLATES.length);
   });
 
   it('opens an email for editing', () => {

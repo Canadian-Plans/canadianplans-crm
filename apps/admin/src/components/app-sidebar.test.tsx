@@ -15,6 +15,7 @@ const getLeadsSummary = vi.fn();
 const listWorkspaceMembers = vi.fn();
 const signOut = vi.fn();
 const askAi = vi.hoisted(() => ({ enabled: false }));
+const membership = vi.hoisted((): { roles: string[] } => ({ roles: ['owner'] }));
 vi.mock('./ai/assistant-provider', () => ({
   useOptionalAssistant: () => ({ conversations: { enabled: askAi.enabled } }),
 }));
@@ -40,6 +41,12 @@ vi.mock('./staff-session-provider', () => ({
         name: 'CanadaWide',
         roles: ['owner'],
       },
+      {
+        id: '10000000-0000-4000-8000-000000000003',
+        slug: 'canadian-plans',
+        name: 'Canadian Plans',
+        roles: membership.roles,
+      },
     ],
   }),
 }));
@@ -61,6 +68,7 @@ describe('AppSidebar', () => {
     });
     getLeadsSummary.mockReset();
     askAi.enabled = false;
+    membership.roles = ['owner'];
     getLeadsSummary.mockResolvedValue({
       types: [],
       archived: 0,
@@ -152,6 +160,53 @@ describe('AppSidebar', () => {
     ]);
     expect(screen.queryByRole('link', { name: /documents/i })).toBeNull();
     expect(screen.queryByText('Manage')).toBeNull();
+  });
+
+  it('shows Hiring to an owner on the Canadian Plans site only', () => {
+    usePathname.mockReturnValue('/w/canadian-plans/leads');
+    const { unmount } = renderSidebar('canadian-plans');
+    expect(groupsOf()[1]).toEqual({
+      heading: 'Work',
+      links: ['Leads', 'My tasks', 'Mail', 'Hiring'],
+    });
+    unmount();
+
+    for (const site of ['canadawide', 'getcanadasim']) {
+      usePathname.mockReturnValue(`/w/${site}/leads`);
+      const view = renderSidebar(site);
+      expect(screen.queryByRole('link', { name: /^hiring$/i })).toBeNull();
+      view.unmount();
+    }
+  });
+
+  it('shows Hiring to the Hiring role and hides it from other roles', () => {
+    usePathname.mockReturnValue('/w/canadian-plans/leads');
+    membership.roles = ['hiring'];
+    const hiring = renderSidebar('canadian-plans');
+    expect(screen.getByRole('link', { name: /^hiring$/i })).toBeTruthy();
+    // A Hiring-only member sees Hiring and Settings: no sales pages.
+    expect(
+      screen
+        .getAllByRole('link')
+        .map((link) => link.textContent?.trim())
+        .filter((name) =>
+          [
+            'Dashboard',
+            'Leads',
+            'My tasks',
+            'Mail',
+            'Analytics',
+            'Automations',
+            'Hiring',
+            'Settings',
+          ].includes(name ?? ''),
+        ),
+    ).toEqual(['Hiring', 'Settings']);
+    hiring.unmount();
+
+    membership.roles = ['leads', 'viewer'];
+    renderSidebar('canadian-plans');
+    expect(screen.queryByRole('link', { name: /^hiring$/i })).toBeNull();
   });
 
   it('puts Ask AI under Dashboard, outside the headed groups, only when conversations are stored', () => {

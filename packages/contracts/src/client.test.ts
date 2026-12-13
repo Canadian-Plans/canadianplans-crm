@@ -123,6 +123,7 @@ describe('createBackendClient transport', () => {
         externalRef: null,
         updatedAt: '2026-09-14T00:00:00.000Z',
       },
+      orderLink: null,
       requestId: UUID,
     });
     await client.leads.update(
@@ -154,16 +155,18 @@ describe('createBackendClient transport', () => {
     expect(created.calls[1]?.headers.get('idempotency-key')).toBe('cp_9f2c:retry.1');
     expect(created.calls[1]?.headers.get('x-turnstile-token')).toBe('proof');
 
-    const updated = harness(200, { lead: summary, replayed: true, requestId: UUID });
+    const orderLink = { token: `gtol_${'A'.repeat(43)}`, expiresAt: '2026-10-14T00:00:00.000Z' };
+    const updated = harness(200, { lead: summary, replayed: true, orderLink, requestId: UUID });
     await updated.client.leads.update(UUID, { submit: true }, { draftGrant: 'g' });
     const replay = await updated.client.leads.update(
       UUID,
-      { submit: true },
+      { submit: true, issueOrderLink: true },
       { draftGrant: 'g', idempotencyKey: 'cp_9f2c:retry.1' },
     );
     expect(updated.calls[0]?.headers.has('idempotency-key')).toBe(false);
     expect(updated.calls[1]?.headers.get('idempotency-key')).toBe('cp_9f2c:retry.1');
     expect(replay.replayed).toBe(true);
+    expect(replay.orderLink).toEqual(orderLink);
   });
 
   it('refuses a malformed idempotency key before sending', async () => {
@@ -1497,5 +1500,80 @@ describe('Ask AI saved chat client methods', () => {
     expect(await harness(200, usage).client.staff.getAiUsage(UUID, { period: 7 })).toEqual(usage);
     const drifted = harness(200, { ...usage, failures: [{ code: 'Timeout!', turns: 1 }] });
     await expect(drifted.client.staff.getAiUsage(UUID)).rejects.toThrow();
+  });
+});
+
+describe('lead search stays out of the request URL (#83)', () => {
+  const list = {
+    leads: [],
+    page: { page: 1, pageSize: 50, total: 0 },
+    access: { contacts: true, manage: true },
+    requestId: UUID,
+  };
+  const board = {
+    leadType: 'internet',
+    columns: [],
+    access: { contacts: true, manage: true },
+    requestId: UUID,
+  };
+  const filter = { key: 'permitType', op: 'eq', value: 'student' } as const;
+
+  it('posts a searched list to /leads/search with the text and the filters in the body', async () => {
+    const { client, calls } = harness(200, list);
+    await client.staff.listLeads(UUID, {
+      q: 'Avery Example',
+      type: 'sim_order',
+      where: [filter],
+      columns: ['permitType'],
+      sort: 'createdAt:desc',
+      page: 2,
+    });
+    expect(calls[0]?.method).toBe('POST');
+    expect(calls[0]?.url).toBe(
+      `https://api.example.test/api/v1/staff/workspaces/${UUID}/leads/search`,
+    );
+    expect(calls[0]?.url).not.toMatch(/avery/i);
+    expect(JSON.parse(calls[0]?.body ?? '{}')).toEqual({
+      q: 'Avery Example',
+      type: 'sim_order',
+      where: [filter],
+      columns: ['permitType'],
+      sort: 'createdAt:desc',
+      page: 2,
+    });
+  });
+
+  it('still reads an unsearched list with GET and its filters in the query', async () => {
+    const { client, calls } = harness(200, list);
+    await client.staff.listLeads(UUID, { type: 'sim_order', where: [filter], pageSize: 8 });
+    expect(calls[0]?.method).toBe('GET');
+    const url = new URL(calls[0]?.url ?? '');
+    expect(url.pathname).toBe(`/api/v1/staff/workspaces/${UUID}/leads`);
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      type: 'sim_order',
+      where: JSON.stringify([filter]),
+      pageSize: '8',
+    });
+    expect(calls[0]?.body).toBeUndefined();
+  });
+
+  it('posts a searched board to /leads/board/search', async () => {
+    const { client, calls } = harness(200, board);
+    await client.staff.leadBoard(UUID, { type: 'internet', q: 'avery@example.test', perStage: 20 });
+    expect(calls[0]?.method).toBe('POST');
+    expect(calls[0]?.url).toBe(
+      `https://api.example.test/api/v1/staff/workspaces/${UUID}/leads/board/search`,
+    );
+    expect(JSON.parse(calls[0]?.body ?? '{}')).toEqual({
+      q: 'avery@example.test',
+      type: 'internet',
+      perStage: 20,
+    });
+
+    await client.staff.leadBoard(UUID, { type: 'internet' });
+    expect(calls[1]?.method).toBe('GET');
+    expect(calls[1]?.url).toBe(
+      `https://api.example.test/api/v1/staff/workspaces/${UUID}/leads/board?type=internet`,
+    );
   });
 });

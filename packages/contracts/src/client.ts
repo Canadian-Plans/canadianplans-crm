@@ -230,13 +230,25 @@ import {
   apiErrorResponseSchema,
   inviteStaffRequestSchema,
   inviteStaffResponseSchema,
+  joinCheckRequestSchema,
+  joinCheckResponseSchema,
+  listInvitationsResponseSchema,
+  resendInvitationResponseSchema,
+  type JoinCheckRequest,
+  type JoinCheckResponse,
+  type ListInvitationsResponse,
+  type ResendInvitationResponse,
   revokeStaffResponseSchema,
+  setMemberRolesRequestSchema,
+  setMemberRolesResponseSchema,
   staffWorkspaceAccessResponseSchema,
   staffWorkspacesResponseSchema,
   type ApiErrorCode,
   type InviteStaffRequest,
   type InviteStaffResponse,
   type RevokeStaffResponse,
+  type SetMemberRolesRequest,
+  type SetMemberRolesResponse,
   type StaffWorkspaceAccessResponse,
   type StaffWorkspacesResponse,
 } from './staff-auth';
@@ -258,6 +270,28 @@ import {
   type PropertyResponse,
   type SavePropertyLayoutRequest,
 } from './property-layouts';
+import {
+  addJobApplicationNoteRequestSchema,
+  createJobPostingRequestSchema,
+  jobApplicationFileLinkResponseSchema,
+  jobApplicationResponseSchema,
+  jobPostingResponseSchema,
+  eraseJobApplicationResponseSchema,
+  listJobApplicationsResponseSchema,
+  listJobPostingsResponseSchema,
+  updateJobApplicationStageRequestSchema,
+  updateJobPostingRequestSchema,
+  type CreateJobPostingRequest,
+  type EraseJobApplicationResponse,
+  type JobApplicationFileLinkResponse,
+  type JobApplicationResponse,
+  type JobPostingResponse,
+  type ListJobApplicationsQuery,
+  type ListJobApplicationsResponse,
+  type ListJobPostingsResponse,
+  type UpdateJobApplicationStageRequest,
+  type UpdateJobPostingRequest,
+} from './hiring';
 import {
   createPlanRequestSchema,
   listPlansResponseSchema,
@@ -300,10 +334,14 @@ import {
   createServiceCredentialResponseSchema,
   listServiceCredentialsResponseSchema,
   revokeServiceCredentialResponseSchema,
+  updateServiceCredentialRequestSchema,
+  updateServiceCredentialResponseSchema,
   type CreateServiceCredentialRequest,
   type CreateServiceCredentialResponse,
   type ListServiceCredentialsResponse,
   type RevokeServiceCredentialResponse,
+  type UpdateServiceCredentialRequest,
+  type UpdateServiceCredentialResponse,
 } from './website-auth';
 import {
   analyticsResponseSchema,
@@ -323,6 +361,8 @@ import {
 } from './reports';
 import {
   leadBoardResponseSchema,
+  searchLeadBoardRequestSchema,
+  searchWorkspaceLeadsRequestSchema,
   leadsSummaryResponseSchema,
   leadStatsResponseSchema,
   listWorkspaceLeadsResponseSchema,
@@ -540,6 +580,10 @@ export interface CustomerGrantOption {
 
 export interface BackendClient {
   health(): Promise<HealthResponse>;
+  join: {
+    /** Public: the bearer is ignored, so any placeholder credential will do. */
+    check(body: JoinCheckRequest): Promise<JoinCheckResponse>;
+  };
   leads: {
     read(leadId: string, options: { draftGrant: string }): Promise<ReadLeadResponse>;
     create(
@@ -613,12 +657,24 @@ export interface BackendClient {
     workspaceAccess(workspaceId: string): Promise<StaffWorkspaceAccessResponse>;
     invite(workspaceId: string, body: InviteStaffRequest): Promise<InviteStaffResponse>;
     revokeMembership(workspaceId: string, membershipId: string): Promise<RevokeStaffResponse>;
+    setMemberRoles(
+      workspaceId: string,
+      membershipId: string,
+      body: SetMemberRolesRequest,
+    ): Promise<SetMemberRolesResponse>;
     listMembers(workspaceId: string): Promise<ListAssignableMembersResponse>;
+    listInvitations(workspaceId: string): Promise<ListInvitationsResponse>;
+    resendInvitation(workspaceId: string, membershipId: string): Promise<ResendInvitationResponse>;
     listServiceCredentials(workspaceId: string): Promise<ListServiceCredentialsResponse>;
     createServiceCredential(
       workspaceId: string,
       body: CreateServiceCredentialRequest,
     ): Promise<CreateServiceCredentialResponse>;
+    updateServiceCredential(
+      workspaceId: string,
+      credentialId: string,
+      body: UpdateServiceCredentialRequest,
+    ): Promise<UpdateServiceCredentialResponse>;
     revokeServiceCredential(
       workspaceId: string,
       credentialId: string,
@@ -730,6 +786,43 @@ export interface BackendClient {
     listPlans(workspaceId: string, query?: ListPlansQueryInput): Promise<ListPlansResponse>;
     createPlan(workspaceId: string, body: CreatePlanRequestInput): Promise<PlanResponse>;
     updatePlan(workspaceId: string, planId: string, body: UpdatePlanRequest): Promise<PlanResponse>;
+    /** Hiring (owner only): job posts and the careers page's applications. */
+    listJobPostings(workspaceId: string): Promise<ListJobPostingsResponse>;
+    createJobPosting(
+      workspaceId: string,
+      body: CreateJobPostingRequest,
+    ): Promise<JobPostingResponse>;
+    getJobPosting(workspaceId: string, jobId: string): Promise<JobPostingResponse>;
+    updateJobPosting(
+      workspaceId: string,
+      jobId: string,
+      body: UpdateJobPostingRequest,
+    ): Promise<JobPostingResponse>;
+    listJobApplications(
+      workspaceId: string,
+      query?: ListJobApplicationsQuery,
+    ): Promise<ListJobApplicationsResponse>;
+    getJobApplication(workspaceId: string, applicationId: string): Promise<JobApplicationResponse>;
+    eraseJobApplication(
+      workspaceId: string,
+      applicationId: string,
+    ): Promise<EraseJobApplicationResponse>;
+    updateJobApplicationStage(
+      workspaceId: string,
+      applicationId: string,
+      body: UpdateJobApplicationStageRequest,
+    ): Promise<JobApplicationResponse>;
+    addJobApplicationNote(
+      workspaceId: string,
+      applicationId: string,
+      body: { body: string },
+    ): Promise<JobApplicationResponse>;
+    createJobApplicationFileLink(
+      workspaceId: string,
+      applicationId: string,
+      fileId: string,
+      disposition?: 'inline' | 'attachment',
+    ): Promise<JobApplicationFileLinkResponse>;
     getEmailSettings(workspaceId: string): Promise<EmailSettingsResponse>;
     updateEmailSettings(
       workspaceId: string,
@@ -934,6 +1027,12 @@ export interface BackendClient {
 }
 
 const encode = encodeURIComponent;
+
+/** A JSON string's value, unknown until a schema reads it. */
+function jsonValue(raw: string): unknown {
+  const value: unknown = JSON.parse(raw);
+  return value;
+}
 
 export function createBackendClient(options: BackendClientOptions): BackendClient {
   const origin = new URL(options.baseUrl).origin;
@@ -1174,6 +1273,15 @@ export function createBackendClient(options: BackendClientOptions): BackendClien
   return {
     health: () =>
       call({ method: 'GET', path: '/api/v1/health', responseSchema: healthResponseSchema }),
+    join: {
+      check: (body) =>
+        call({
+          method: 'POST',
+          path: '/api/v1/join/check',
+          body: joinCheckRequestSchema.parse(body),
+          responseSchema: joinCheckResponseSchema,
+        }),
+    },
 
     leads: {
       read: (leadId, opts) =>
@@ -1345,11 +1453,30 @@ export function createBackendClient(options: BackendClientOptions): BackendClien
           path: `/api/v1/staff/workspaces/${encode(workspaceId)}/memberships/${encode(membershipId)}`,
           responseSchema: revokeStaffResponseSchema,
         }),
+      setMemberRoles: (workspaceId, membershipId, body) =>
+        call({
+          method: 'PUT',
+          path: `/api/v1/staff/workspaces/${encode(workspaceId)}/memberships/${encode(membershipId)}/roles`,
+          body: setMemberRolesRequestSchema.parse(body),
+          responseSchema: setMemberRolesResponseSchema,
+        }),
       listMembers: (workspaceId) =>
         call({
           method: 'GET',
           path: `/api/v1/staff/workspaces/${encode(workspaceId)}/members`,
           responseSchema: listAssignableMembersResponseSchema,
+        }),
+      listInvitations: (workspaceId) =>
+        call({
+          method: 'GET',
+          path: `/api/v1/staff/workspaces/${encode(workspaceId)}/invitations`,
+          responseSchema: listInvitationsResponseSchema,
+        }),
+      resendInvitation: (workspaceId, membershipId) =>
+        call({
+          method: 'POST',
+          path: `/api/v1/staff/workspaces/${encode(workspaceId)}/invitations/${encode(membershipId)}/resend`,
+          responseSchema: resendInvitationResponseSchema,
         }),
       listServiceCredentials: (workspaceId) =>
         call({
@@ -1364,6 +1491,13 @@ export function createBackendClient(options: BackendClientOptions): BackendClien
           body: createServiceCredentialRequestSchema.parse(body),
           responseSchema: createServiceCredentialResponseSchema,
         }),
+      updateServiceCredential: (workspaceId, credentialId, body) =>
+        call({
+          method: 'PATCH',
+          path: `/api/v1/staff/workspaces/${encode(workspaceId)}/service-credentials/${encode(credentialId)}`,
+          body: updateServiceCredentialRequestSchema.parse(body),
+          responseSchema: updateServiceCredentialResponseSchema,
+        }),
       revokeServiceCredential: (workspaceId, credentialId) =>
         call({
           method: 'DELETE',
@@ -1376,8 +1510,43 @@ export function createBackendClient(options: BackendClientOptions): BackendClien
           body,
           exportOptions,
         ),
-      listLeads: (workspaceId, query) =>
-        call({
+      listLeads: (workspaceId, query) => {
+        const where =
+          typeof query?.where === 'string'
+            ? query.where
+            : query?.where && query.where.length > 0
+              ? JSON.stringify(query.where)
+              : undefined;
+        const columns =
+          typeof query?.columns === 'string'
+            ? query.columns
+            : query?.columns && query.columns.length > 0
+              ? query.columns.join(',')
+              : undefined;
+        const q = query && 'q' in query ? query.q : undefined;
+        // A search is a customer's name, email or phone: in the body, never the URL (#83).
+        if (q !== undefined) {
+          return call({
+            method: 'POST',
+            path: `/api/v1/staff/workspaces/${encode(workspaceId)}/leads/search`,
+            body: searchWorkspaceLeadsRequestSchema.parse({
+              q,
+              status: query?.status,
+              type: query?.type,
+              stage: query?.stage,
+              assignee: query?.assignee,
+              view: query?.view,
+              dueBy: query?.dueBy,
+              where: where === undefined ? undefined : jsonValue(where),
+              sort: query?.sort,
+              columns: columns?.split(','),
+              page: query?.page,
+              pageSize: query?.pageSize,
+            }),
+            responseSchema: listWorkspaceLeadsResponseSchema,
+          });
+        }
+        return call({
           method: 'GET',
           path: `/api/v1/staff/workspaces/${encode(workspaceId)}/leads`,
           query: {
@@ -1385,27 +1554,17 @@ export function createBackendClient(options: BackendClientOptions): BackendClien
             type: query?.type,
             stage: query?.stage,
             assignee: query?.assignee,
-            q: query?.q,
             view: query?.view,
             dueBy: query?.dueBy,
-            where:
-              typeof query?.where === 'string'
-                ? query.where
-                : query?.where && query.where.length > 0
-                  ? JSON.stringify(query.where)
-                  : undefined,
+            where,
             sort: query?.sort,
-            columns:
-              typeof query?.columns === 'string'
-                ? query.columns
-                : query?.columns && query.columns.length > 0
-                  ? query.columns.join(',')
-                  : undefined,
+            columns,
             page: query?.page,
             pageSize: query?.pageSize,
           },
           responseSchema: listWorkspaceLeadsResponseSchema,
-        }),
+        });
+      },
       leadsSummary: (workspaceId, query) =>
         call({
           method: 'GET',
@@ -1436,6 +1595,7 @@ export function createBackendClient(options: BackendClientOptions): BackendClien
             paymentStatus: query.paymentStatus,
             planId: query.planId,
             delivery: query.delivery,
+            where: query.where,
           },
           responseSchema: analyticsResponseSchema,
         }),
@@ -1446,24 +1606,40 @@ export function createBackendClient(options: BackendClientOptions): BackendClien
           query: { leadType: query.leadType, days: query.days },
           responseSchema: sourceReportResponseSchema,
         }),
-      leadBoard: (workspaceId, query) =>
-        call({
+      leadBoard: (workspaceId, query) => {
+        const where =
+          typeof query.where === 'string'
+            ? query.where
+            : query.where && query.where.length > 0
+              ? JSON.stringify(query.where)
+              : undefined;
+        const q = 'q' in query ? query.q : undefined;
+        if (q !== undefined) {
+          return call({
+            method: 'POST',
+            path: `/api/v1/staff/workspaces/${encode(workspaceId)}/leads/board/search`,
+            body: searchLeadBoardRequestSchema.parse({
+              q,
+              type: query.type,
+              assignee: query.assignee,
+              where: where === undefined ? undefined : jsonValue(where),
+              perStage: query.perStage,
+            }),
+            responseSchema: leadBoardResponseSchema,
+          });
+        }
+        return call({
           method: 'GET',
           path: `/api/v1/staff/workspaces/${encode(workspaceId)}/leads/board`,
           query: {
             type: query.type,
             assignee: query.assignee,
-            q: query.q,
-            where:
-              typeof query.where === 'string'
-                ? query.where
-                : query.where && query.where.length > 0
-                  ? JSON.stringify(query.where)
-                  : undefined,
+            where,
             perStage: query.perStage,
           },
           responseSchema: leadBoardResponseSchema,
-        }),
+        });
+      },
       getLead: (workspaceId, leadId) =>
         call({
           method: 'GET',
@@ -1649,6 +1825,77 @@ export function createBackendClient(options: BackendClientOptions): BackendClien
           path: `/api/v1/staff/workspaces/${encode(workspaceId)}/plans/${encode(planId)}`,
           body: updatePlanRequestSchema.parse(body),
           responseSchema: planResponseSchema,
+        }),
+      listJobPostings: (workspaceId) =>
+        call({
+          method: 'GET',
+          path: `/api/v1/staff/workspaces/${encode(workspaceId)}/hiring/jobs`,
+          responseSchema: listJobPostingsResponseSchema,
+        }),
+      createJobPosting: (workspaceId, body) =>
+        call({
+          method: 'POST',
+          path: `/api/v1/staff/workspaces/${encode(workspaceId)}/hiring/jobs`,
+          body: createJobPostingRequestSchema.parse(body),
+          responseSchema: jobPostingResponseSchema,
+        }),
+      getJobPosting: (workspaceId, jobId) =>
+        call({
+          method: 'GET',
+          path: `/api/v1/staff/workspaces/${encode(workspaceId)}/hiring/jobs/${encode(jobId)}`,
+          responseSchema: jobPostingResponseSchema,
+        }),
+      updateJobPosting: (workspaceId, jobId, body) =>
+        call({
+          method: 'PATCH',
+          path: `/api/v1/staff/workspaces/${encode(workspaceId)}/hiring/jobs/${encode(jobId)}`,
+          body: updateJobPostingRequestSchema.parse(body),
+          responseSchema: jobPostingResponseSchema,
+        }),
+      listJobApplications: (workspaceId, query) =>
+        call({
+          method: 'GET',
+          path: `/api/v1/staff/workspaces/${encode(workspaceId)}/hiring/applications`,
+          query: {
+            job: query?.job,
+            stage: query?.stage,
+            flagged: query?.flagged,
+            cursor: query?.cursor,
+          },
+          responseSchema: listJobApplicationsResponseSchema,
+        }),
+      getJobApplication: (workspaceId, applicationId) =>
+        call({
+          method: 'GET',
+          path: `/api/v1/staff/workspaces/${encode(workspaceId)}/hiring/applications/${encode(applicationId)}`,
+          responseSchema: jobApplicationResponseSchema,
+        }),
+      eraseJobApplication: (workspaceId, applicationId) =>
+        call({
+          method: 'DELETE',
+          path: `/api/v1/staff/workspaces/${encode(workspaceId)}/hiring/applications/${encode(applicationId)}`,
+          responseSchema: eraseJobApplicationResponseSchema,
+        }),
+      updateJobApplicationStage: (workspaceId, applicationId, body) =>
+        call({
+          method: 'PATCH',
+          path: `/api/v1/staff/workspaces/${encode(workspaceId)}/hiring/applications/${encode(applicationId)}`,
+          body: updateJobApplicationStageRequestSchema.parse(body),
+          responseSchema: jobApplicationResponseSchema,
+        }),
+      addJobApplicationNote: (workspaceId, applicationId, body) =>
+        call({
+          method: 'POST',
+          path: `/api/v1/staff/workspaces/${encode(workspaceId)}/hiring/applications/${encode(applicationId)}/notes`,
+          body: addJobApplicationNoteRequestSchema.parse(body),
+          responseSchema: jobApplicationResponseSchema,
+        }),
+      createJobApplicationFileLink: (workspaceId, applicationId, fileId, disposition) =>
+        call({
+          method: 'POST',
+          path: `/api/v1/staff/workspaces/${encode(workspaceId)}/hiring/applications/${encode(applicationId)}/files/${encode(fileId)}/link`,
+          query: { disposition },
+          responseSchema: jobApplicationFileLinkResponseSchema,
         }),
       getEmailSettings: (workspaceId) =>
         call({

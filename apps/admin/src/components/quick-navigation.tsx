@@ -15,10 +15,11 @@ import {
 } from '@canadian-plans/ui';
 
 import { getStaffLeads } from '../lib/api';
+import { openLeadSearch } from '../lib/lead-search-handoff';
 import { describeError } from '../lib/error-text';
 import { leadDisplayName } from './leads/lead-display';
 import { useAskAiPageAvailable } from './ai/chat-nav';
-import { mainNavEntries } from './nav-items';
+import { mainNavEntries, navAccess, worksSales } from './nav-items';
 import { useStaffSession } from './staff-session-provider';
 
 /** Leads are searched once this many characters are typed, a moment after typing stops. */
@@ -50,7 +51,8 @@ export function QuickNavigation({
   workspaceId?: string;
 }) {
   const router = useRouter();
-  const { accessToken } = useStaffSession();
+  const { accessToken, workspaces } = useStaffSession();
+  const roles = workspaces.find((site) => site.slug === workspaceSlug)?.roles;
   const askAi = useAskAiPageAvailable();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -70,7 +72,9 @@ export function QuickNavigation({
   }, []);
 
   const term = query.trim();
-  const searchable = Boolean(accessToken && workspaceId) && term.length >= LEAD_SEARCH_MIN;
+  // Lead search is for the sales roles; a Hiring-only member gets pages only.
+  const searchable =
+    Boolean(accessToken && workspaceId) && worksSales(roles) && term.length >= LEAD_SEARCH_MIN;
   useEffect(() => {
     const current = ++generation.current;
     if (!searchable || !accessToken || !workspaceId) {
@@ -101,7 +105,7 @@ export function QuickNavigation({
     return () => clearTimeout(timer);
   }, [searchable, term, accessToken, workspaceId]);
 
-  const pages = mainNavEntries(askAi).filter((item) =>
+  const pages = mainNavEntries(navAccess(workspaceSlug, roles, askAi)).filter((item) =>
     item.label.toLowerCase().includes(term.toLowerCase()),
   );
   const leads = search.status === 'done' ? search.leads : [];
@@ -122,7 +126,9 @@ export function QuickNavigation({
         <DialogHeader>
           <DialogTitle>Search</DialogTitle>
           <DialogDescription>
-            Find a lead by name, order number, email or phone, or go to a page.
+            {worksSales(roles)
+              ? 'Find a lead by name, order number, email or phone, or go to a page.'
+              : 'Go to a page.'}
           </DialogDescription>
         </DialogHeader>
         <Input
@@ -181,8 +187,13 @@ export function QuickNavigation({
               ))}
               {search.status === 'done' && search.total > leads.length ? (
                 <Link
-                  href={`/w/${workspaceSlug}/leads?q=${encodeURIComponent(term.slice(0, 100))}`}
-                  onClick={close}
+                  href={`/w/${workspaceSlug}/leads`}
+                  onClick={() => {
+                    // The search is a customer's name, email or phone: handed to the
+                    // inbox in memory, never in the address (#83).
+                    openLeadSearch(term.slice(0, 100));
+                    close();
+                  }}
                   className="px-3 py-1.5 text-xs text-primary hover:underline"
                 >
                   See all {search.total} matches in Leads

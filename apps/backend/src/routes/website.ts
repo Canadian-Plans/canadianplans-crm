@@ -50,12 +50,17 @@ import {
   DatabaseLeadStore,
   ExternalRefTakenError,
   LeadIdTakenError,
+  LeadTypeNotPermittedError,
   OrderIntakeError,
   type LeadStore,
 } from '../leads/store.js';
 import { parseDraftGrantToken } from '../leads/token.js';
 import { checkLeadIntake } from '../leads/types.js';
 import { DatabasePlanStore, type PlanStore } from '../plans/store.js';
+import { customerEmailEnvironmentFromEnv } from '../email/senders.js';
+import { DatabaseHiringStore, type HiringStore } from '../hiring/store.js';
+import { addWebsiteHiringRoutes } from './hiring-website.js';
+import { loadTrackingSecret } from '../tracking/secrets.js';
 import { createTurnstileVerifier } from '../website/turnstile.js';
 import {
   loadEndpointRateLimits,
@@ -72,6 +77,7 @@ const endpointRateLimits = loadEndpointRateLimits();
 export interface WebsiteRouteDependencies {
   auth: WebsiteAuthDependencies;
   leads: { store: LeadStore };
+  orderLinkSecret?: string | undefined;
   documents?: {
     service: Pick<
       DocumentService,
@@ -83,6 +89,8 @@ export interface WebsiteRouteDependencies {
   identities?: { store: IdentityStore };
   /** The site's plans for its storefront; `createApp` supplies the staff plan store when omitted. */
   plans?: { store: PlanStore };
+  /** The careers page: open jobs and applications. Absent, hiring answers `hiring_unavailable`. */
+  hiring?: { store: HiringStore };
 }
 
 /**
@@ -148,7 +156,9 @@ export function createDefaultWebsiteRouteDependencies(): WebsiteRouteDependencie
           : (req, action) => verifiers.get(action)?.(req.get('x-turnstile-token')) ?? false,
     },
     leads: { store: new DatabaseLeadStore() },
+    orderLinkSecret: loadTrackingSecret(),
     plans: { store: new DatabasePlanStore() },
+    hiring: { store: new DatabaseHiringStore({ email: customerEmailEnvironmentFromEnv() }) },
     ...documentsDependencies(),
     ...identityDependencies(),
   };
@@ -305,6 +315,7 @@ export function createWebsiteRouter(dependencies: WebsiteRouteDependencies): Rou
           submit: body.data.submit,
           order: body.data.order,
           submittedFrom: body.data.submittedFrom,
+          websiteCredentialId: ctx.credentialId,
           idempotency,
         });
         res.status(201).json({
@@ -316,6 +327,11 @@ export function createWebsiteRouter(dependencies: WebsiteRouteDependencies): Rou
       } catch (error) {
         if (error instanceof IdempotencyError) {
           sendIdempotencyRefusal(res, req.id, error.code);
+          return;
+        }
+        // Issue #84: the key is not permitted this lead type; no lead was created.
+        if (error instanceof LeadTypeNotPermittedError) {
+          sendDomainError(res, req.id, error.code, 403, { field: 'leadType' });
           return;
         }
         if (error instanceof OrderIntakeError) {
@@ -407,6 +423,8 @@ export function createWebsiteRouter(dependencies: WebsiteRouteDependencies): Rou
         sendDomainError(res, req.id, 'validation_error', 400, { field: IDEMPOTENCY_KEY_HEADER });
         return;
       }
+      // Requesting a link does not change the submitted order's fingerprint.
+      const { issueOrderLink, ...orderUpdate } = body.data;
       // Only a submission is made once; a plain save is already repeatable.
       const idempotency: IdempotencyInput | undefined =
         key.keyHash === undefined || body.data.submit !== true
@@ -415,7 +433,7 @@ export function createWebsiteRouter(dependencies: WebsiteRouteDependencies): Rou
               keyHash: key.keyHash,
               fingerprint: requestFingerprint({
                 leadId: leadId.data,
-                body: withoutSubmittedFrom(body.data),
+                body: withoutSubmittedFrom(orderUpdate),
               }),
             };
 
@@ -440,6 +458,11 @@ export function createWebsiteRouter(dependencies: WebsiteRouteDependencies): Rou
           order: body.data.order,
           submit: body.data.submit,
           submittedFrom: body.data.submittedFrom,
+          websiteCredentialId: ctx.credentialId,
+          orderLinkSecret:
+            issueOrderLink && ctx.scopes.includes('tracking')
+              ? dependencies.orderLinkSecret
+              : undefined,
           idempotency,
         });
 
@@ -453,6 +476,10 @@ export function createWebsiteRouter(dependencies: WebsiteRouteDependencies): Rou
         }
         if (outcome.status === 'draft_submitted') {
           sendDomainError(res, req.id, 'draft_already_submitted', 409);
+          return;
+        }
+        if (outcome.status === 'lead_type_not_permitted') {
+          sendDomainError(res, req.id, 'lead_type_not_permitted', 403, { field: 'leadType' });
           return;
         }
         if (outcome.status === 'order_not_allowed' || outcome.status === 'plan_not_available') {
@@ -477,6 +504,7 @@ export function createWebsiteRouter(dependencies: WebsiteRouteDependencies): Rou
         res.json({
           lead: outcome.lead,
           ...(outcome.replayed ? { replayed: true } : {}),
+          orderLink: outcome.orderLink ?? null,
           requestId: req.id,
         });
       } catch (error) {
@@ -555,6 +583,10 @@ export function createWebsiteRouter(dependencies: WebsiteRouteDependencies): Rou
         }
         if (outcome.status === 'too_many_open') {
           sendWebsiteError(res, req.id, 'rate_limited', 429, { 'retry-after': '60' });
+          return;
+        }
+        if (outcome.status === 'unsupported_type') {
+          sendDomainError(res, req.id, 'validation_error', 400);
           return;
         }
         sendDomainError(res, req.id, 'checklist_mismatch', 409);
@@ -747,6 +779,10 @@ export function createWebsiteRouter(dependencies: WebsiteRouteDependencies): Rou
           sendWebsiteError(res, req.id, 'rate_limited', 429, { 'retry-after': '60' });
           return;
         }
+        if (outcome.status === 'unsupported_type') {
+          sendDomainError(res, req.id, 'validation_error', 400);
+          return;
+        }
         sendDomainError(res, req.id, 'lead_not_found', 404);
       } catch (error) {
         failRequest(req, res, '/api/v1/website/leads/:leadId/identity/uploads', error);
@@ -820,7 +856,9 @@ export function createWebsiteRouter(dependencies: WebsiteRouteDependencies): Rou
             case 'expired':
               sendDomainError(res, req.id, 'upload_expired', 410);
               return;
+            // Only job applications close to files; a lead's upload never does.
             case 'not_found':
+            case 'parent_closed':
               sendDomainError(res, req.id, 'upload_not_found', 404);
               return;
           }
@@ -880,6 +918,15 @@ export function createWebsiteRouter(dependencies: WebsiteRouteDependencies): Rou
       }
     },
   );
+
+  addWebsiteHiringRoutes(router, {
+    dependencies: { hiring: dependencies.hiring, documents: dependencies.documents },
+    auth: dependencies.auth,
+    authenticate,
+    admit,
+    limits: { leads: endpointRateLimits.leads, uploads: endpointRateLimits.uploads },
+    fail: failRequest,
+  });
 
   return router;
 }

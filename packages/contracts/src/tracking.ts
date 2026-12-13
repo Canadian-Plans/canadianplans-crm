@@ -21,8 +21,8 @@ import { leadStageSchema } from './workspace-leads';
  * the shape of one tracked order and the website API's requests and answers.
  *
  * Paths, all under `/api/v1/website/tracking`:
- * - `POST /code`, `POST /verify`: email only; the code request answers the
- *   same `code_sent` whether or not the email has orders on this site.
+ * - `POST /code`, `POST /verify`: email only; the code request answers
+ *   `code_sent`, or `no_orders` when the email has no order on this site.
  * - `GET /orders`: the verified email's orders, newest first.
  * - `POST /orders/:reference/changes`: a pending change request staff decide.
  * - `POST /orders/:reference/uploads/intents` and
@@ -171,7 +171,12 @@ export const trackingDocumentStateSchema = z.enum([
 ]);
 export type TrackingDocumentState = z.infer<typeof trackingDocumentStateSchema>;
 
-/** An order's reference as the customer reads it and sends it back (`MS-153`, or the lead id). */
+/**
+ * An order's reference as the customer reads it and sends it back (`MS-153`, or
+ * the lead id). Two orders of one email that share a number across lead types
+ * are handed out as `internet:MS-153` and `sim_order:MS-153`, so each reference
+ * names one order; a bare number still takes the newest.
+ */
 export const trackingReferenceSchema = z.string().trim().min(1).max(128);
 
 /** The customer's own pending change request on an order: what they asked for, by request number. */
@@ -256,9 +261,12 @@ const trackingEmailSchema = z
 export const trackingCodeRequestSchema = z.object({ email: trackingEmailSchema }).strict();
 export type TrackingCodeRequest = z.infer<typeof trackingCodeRequestSchema>;
 
-/** The neutral answer, the same whether or not the email has orders. */
+/**
+ * `code_sent`: a code is on its way. `no_orders`: the email has no order on
+ * this site to track, so nothing was sent (the site says so to the customer).
+ */
 export const trackingCodeResponseSchema = z.object({
-  status: z.literal('code_sent'),
+  status: z.enum(['code_sent', 'no_orders']),
   requestId: requestIdSchema,
 });
 export type TrackingCodeResponse = z.infer<typeof trackingCodeResponseSchema>;
@@ -281,6 +289,28 @@ export const trackingVerifyResponseSchema = z.object({
   requestId: requestIdSchema,
 });
 export type TrackingVerifyResponse = z.infer<typeof trackingVerifyResponseSchema>;
+
+export const trackingOrderLinkRequestSchema = z
+  .object({
+    token: z.string().min(1).max(205),
+  })
+  .strict();
+
+export const trackingOrderLinkResponseSchema = z.object({
+  grant: trackingGrantSchema,
+  reference: trackingReferenceSchema,
+  /** The order's email, which the site shows in full. */
+  email: trackingEmailSchema,
+  /** The same email masked (`j•••@example.com`), for a site that predates `email`. */
+  maskedEmail: z.string().min(1).max(257),
+  keepCurrentGrant: z.literal(true).optional(),
+  requestId: z.string(),
+});
+
+export const trackingOrderVerifyRequestSchema = trackingVerifyRequestSchema.pick({ code: true });
+export const trackingOrderVerifyResponseSchema = trackingVerifyResponseSchema.extend({
+  email: trackingEmailSchema,
+});
 
 /** `GET /website/tracking/orders`. */
 export const trackingOrdersResponseSchema = z.object({

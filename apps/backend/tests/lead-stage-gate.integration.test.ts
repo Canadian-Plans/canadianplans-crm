@@ -17,22 +17,10 @@ import { DatabaseDocumentStore } from '../src/documents/store.js';
 import { todayInToronto } from '../src/leads/stage-move.js';
 import { DatabaseLeadWorkStore } from '../src/leads/work-store.js';
 import { DatabasePlanStore } from '../src/plans/store.js';
-
-function getDisposableTestDatabaseUrl(): string | undefined {
-  const migrationUrl = process.env.TEST_MIGRATION_DATABASE_URL;
-  const destructiveTestsEnabled = process.env.DB_TEST_ALLOW_DESTRUCTIVE === '1';
-  if (!migrationUrl && !destructiveTestsEnabled && !process.env.CI) return undefined;
-  if (!migrationUrl || !destructiveTestsEnabled) {
-    throw new Error(
-      'Database integration tests require TEST_MIGRATION_DATABASE_URL and DB_TEST_ALLOW_DESTRUCTIVE=1 together.',
-    );
-  }
-  const databaseName = decodeURIComponent(new URL(migrationUrl).pathname.slice(1));
-  if (!databaseName.endsWith('_test')) {
-    throw new Error('TEST_MIGRATION_DATABASE_URL must name a disposable database ending in _test.');
-  }
-  return migrationUrl;
-}
+import {
+  getDisposableTestDatabaseUrl,
+  TEST_RUNTIME_PASSWORD,
+} from '@canadian-plans/db/test-helpers';
 
 const migrationUrl = getDisposableTestDatabaseUrl();
 const databaseTest = migrationUrl ? describe : describe.skip;
@@ -41,7 +29,6 @@ const databaseTest = migrationUrl ? describe : describe.skip;
 const SITE = '18000000-0000-4000-8000-000000000801';
 const ACTOR = '28000000-0000-4000-8000-000000000801';
 const REQUEST = '38000000-0000-4000-8000-000000000801';
-const TEST_RUNTIME_PASSWORD = 'local_ci_runtime_password';
 
 const ctx = { workspaceId: SITE, actorId: ACTOR, requestId: REQUEST };
 
@@ -74,7 +61,11 @@ databaseTest('stage moves, their gates and the documents override', () => {
   });
 
   /** A submitted SIM order at `stage`, with its order details stored as given. */
-  const insertLead = async (stage: string, orderDetails: object): Promise<string> => {
+  const insertLead = async (
+    stage: string,
+    orderDetails: object,
+    payload: { permitType?: 'tourist' | 'student' } = {},
+  ): Promise<string> => {
     const id = randomUUID();
     await admin`
       insert into app.leads (
@@ -82,7 +73,7 @@ databaseTest('stage moves, their gates and the documents override', () => {
         order_details
       ) values (
         ${id}, ${SITE}, 'sim_order', 'submitted', ${stage}, 'ci', '{}'::jsonb,
-        ${admin.json({ schemaVersion: 1, payload: {} })}, ${admin.json(JSON.parse(JSON.stringify(orderDetails)))}
+        ${admin.json({ schemaVersion: 1, payload })}, ${admin.json(JSON.parse(JSON.stringify(orderDetails)))}
       )
     `;
     return id;
@@ -248,6 +239,37 @@ databaseTest('stage moves, their gates and the documents override', () => {
       missing: ['passport'],
     });
     expect(await stageOf(leadId)).toBe('delivered');
+  });
+
+  it('delivers a tourist order with only an approved passport and still requires a student visa', async () => {
+    const tourist = await insertLead('verified', orderOf(gatedPlan), { permitType: 'tourist' });
+    const student = await insertLead('verified', orderOf(gatedPlan), { permitType: 'student' });
+    await approved(tourist, 'passport');
+    await approved(student, 'passport');
+
+    const dispatch = { order: { courier: 'Canada Post' } };
+    expect(await move(tourist, 'delivered', dispatch)).toMatchObject({
+      status: 'updated',
+      lead: { stage: 'delivered' },
+    });
+    expect(await move(tourist, 'activated')).toMatchObject({
+      status: 'updated',
+      lead: { stage: 'activated' },
+    });
+    expect(await move(student, 'delivered', dispatch)).toEqual({
+      status: 'documents_incomplete',
+      missing: ['visa'],
+    });
+    expect(
+      await work.updateLead({
+        ...ctx,
+        leadId: student,
+        stage: 'delivered',
+        catalog: codePropertyCatalog,
+        form: { permitType: 'tourist' },
+        ...dispatch,
+      }),
+    ).toMatchObject({ status: 'updated', lead: { stage: 'delivered' } });
   });
 
   it('checks the documents of the plan a move’s own edit gives the order', async () => {

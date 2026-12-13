@@ -446,6 +446,13 @@ export const leads = appSchema
        */
       submittedIp: inet('submitted_ip'),
       submittedCountry: text('submitted_country'),
+      /**
+       * When the lead was submitted: by the website, or by staff rescuing the
+       * checkout (issue #94). Null while it is a draft, and for an imported
+       * order, which keeps its own `created_at` as its date. Migration 0048
+       * filled it for the leads submitted before it.
+       */
+      submittedAt: timestamp('submitted_at', { withTimezone: true, mode: 'date' }),
       customerDataRestrictedAt: timestamp('customer_data_restricted_at', {
         withTimezone: true,
         mode: 'date',
@@ -543,6 +550,12 @@ export const leadActivities = appSchema
         table.leadId,
         table.createdAt,
       ),
+      // Which leads someone has opened (migration 0051): the sidebar's count of
+      // new leads on every navigation, each list row's "New" badge and the
+      // unopened filter all ask this of the whole site's timeline.
+      index('lead_activities_opened_idx')
+        .on(table.workspaceId, table.leadId)
+        .where(sql`${table.kind} = 'system' and (${table.data} ->> 'event') = 'opened'`),
       tenantPolicy('lead_activities_tenant_policy', table.workspaceId),
       backupReadPolicy('lead_activities'),
     ],
@@ -749,6 +762,14 @@ export const serviceCredentials = appSchema
         .array()
         .default(sql`array[]::text[]`)
         .notNull(),
+      /**
+       * The lead types this key may create and save (issue #84, migration
+       * 0045): a website lead of any other type is refused and nothing is
+       * stored. The backend always writes a list. Null means "not limited":
+       * only a key made by a backend from before the column has it, between
+       * the migration and that backend's replacement.
+       */
+      leadTypes: text('lead_types').array(),
       revokedAt: timestamp('revoked_at', { withTimezone: true, mode: 'date' }),
       createdAt: createdAt(),
     },
@@ -838,7 +859,7 @@ export const auditEvents = appSchema
  * Document metadata. An upload is staged under a presigned PUT, verified by
  * file signature on finalize, then attached; the object itself lives in the
  * Storage bucket named in `bucket`. `record_type`/`record_id` name the owning
- * record (a lead today; orders in a later phase).
+ * record (a lead: an order is a lead's order details).
  */
 export const files = appSchema
   .table(
@@ -891,10 +912,19 @@ export const files = appSchema
         'files_status_check',
         sql`${table.status} in ('uploading', 'verifying', 'available', 'rejected', 'deleted')`,
       ),
-      check('files_record_type_check', sql`${table.recordType} in ('lead', 'order')`),
+      check(
+        'files_record_type_check',
+        sql`${table.recordType} in ('lead', 'order', 'job_application')`,
+      ),
+      // Word and audio are a job application's CV and voice note only
+      // (contracts `documentMediaTypesFor`); a lead's documents stay images and PDFs.
       check(
         'files_content_type_check',
-        sql`${table.declaredContentType} in ('application/pdf', 'image/jpeg', 'image/png', 'image/webp')`,
+        sql`${table.declaredContentType} in ('application/pdf', 'image/jpeg', 'image/png', 'image/webp')
+          or (${table.recordType} = 'job_application' and ${table.declaredContentType} in (
+            'application/msword',
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+            'audio/mpeg', 'audio/mp4', 'audio/wav', 'audio/ogg'))`,
       ),
       check('files_declared_size_check', sql`${table.declaredSizeBytes} > 0`),
       check('files_size_check', sql`${table.sizeBytes} is null or ${table.sizeBytes} >= 0`),
@@ -924,6 +954,18 @@ export const files = appSchema
         table.status,
         table.expiresAt,
       ),
+      // One current file per record and document type (#81): attached, not
+      // replaced, not held for a change request. Attach, release and import
+      // supersede the earlier one first, under a per-slot lock.
+      uniqueIndex('files_one_current_per_slot')
+        .on(table.workspaceId, table.recordType, table.recordId, table.documentType)
+        .where(
+          sql`${table.status} = 'available' and ${table.supersededByFileId} is null and not ${table.heldForChangeRequest}`,
+        ),
+      // The deletion sweep's check that no live file still points at a key (#82).
+      index('files_candidate_key_idx')
+        .on(table.candidateKey)
+        .where(sql`${table.candidateKey} is not null`),
       tenantPolicy('files_tenant_policy', table.workspaceId),
       backupReadPolicy('files'),
     ],
@@ -1043,8 +1085,72 @@ export const fileRevisions = appSchema
         table.fileId,
         table.revision,
       ),
+      index('file_revisions_object_key_idx').on(table.objectKey),
       tenantPolicy('file_revisions_tenant_policy', table.workspaceId),
       backupReadPolicy('file_revisions'),
+    ],
+  )
+  .enableRLS();
+
+/**
+ * The storage objects of document files waiting to be deleted (#82, #108):
+ * one row per object, written in the same transaction that makes the object
+ * disposable (a file tombstoned, a finalize's staging copy, a rejected or
+ * expired upload), so a storage failure or a restart between the commit and
+ * the delete leaves the work recorded. The `document_cleanup` sweep deletes
+ * due rows in batches and marks a row completed only once storage answers
+ * that the object is gone (already absent counts); a row whose key a live
+ * file still references is completed as `kept_referenced` and nothing is
+ * deleted. Completed rows stay, so the backfill of older leftovers never
+ * enqueues the same object twice. Keys are the opaque server-generated ones
+ * (`staging/…`, `candidate/…`).
+ */
+export const fileObjectDeletions = appSchema
+  .table(
+    'file_object_deletions',
+    {
+      id: uuid('id').defaultRandom().primaryKey(),
+      workspaceId: uuid('workspace_id')
+        .notNull()
+        .references(() => workspaces.id, { onDelete: 'cascade' }),
+      bucket: text('bucket').notNull(),
+      objectKey: text('object_key').notNull(),
+      /** The file the object belonged to; no foreign key, as the row may be erased first. */
+      fileId: uuid('file_id'),
+      reason: text('reason').notNull(),
+      /** Not attempted before this: a staging copy waits out its upload link; a failure backs off. */
+      notBefore: timestamp('not_before', { withTimezone: true, mode: 'date' })
+        .defaultNow()
+        .notNull(),
+      attempts: integer('attempts').default(0).notNull(),
+      /** The last failure's code (`r2_cleanup_failed`, …), never a key or a message. */
+      lastError: text('last_error'),
+      completedAt: timestamp('completed_at', { withTimezone: true, mode: 'date' }),
+      /** `deleted`, or `kept_referenced` when a live file still pointed at the key. */
+      outcome: text('outcome'),
+      createdAt: createdAt(),
+      updatedAt: updatedAt(),
+    },
+    (table) => [
+      uniqueIndex('file_object_deletions_object_unique').on(
+        table.workspaceId,
+        table.bucket,
+        table.objectKey,
+      ),
+      index('file_object_deletions_due_idx')
+        .on(table.workspaceId, table.notBefore)
+        .where(sql`${table.completedAt} is null`),
+      check(
+        'file_object_deletions_reason_check',
+        sql`${table.reason} in ('staging_after_attach', 'upload_rejected', 'upload_expired', 'file_deleted', 'backfill')`,
+      ),
+      check(
+        'file_object_deletions_outcome_check',
+        sql`(${table.completedAt} is null and ${table.outcome} is null) or (${table.completedAt} is not null and ${table.outcome} in ('deleted', 'kept_referenced'))`,
+      ),
+      check('file_object_deletions_attempts_check', sql`${table.attempts} >= 0`),
+      tenantPolicy('file_object_deletions_tenant_policy', table.workspaceId),
+      backupReadPolicy('file_object_deletions'),
     ],
   )
   .enableRLS();
@@ -1623,6 +1729,208 @@ export const plans = appSchema
   .enableRLS();
 
 // ---------------------------------------------------------------------------
+// Hiring
+// ---------------------------------------------------------------------------
+
+/**
+ * A site's job posts (contracts `hiring.ts`): written in blocks (key details
+ * and bullet sections as jsonb lists the contract checks), what the apply
+ * form asks for the job, and the fields Google's job search reads. A post is
+ * never deleted (the runtime role has no DELETE): it is closed, and a job
+ * that was ever open keeps its slug. Grants and FORCE RLS are in
+ * `drizzle/0055_hiring_runtime.sql`.
+ */
+export const jobPostings = appSchema
+  .table(
+    'job_postings',
+    {
+      id: uuid('id').defaultRandom().primaryKey(),
+      workspaceId: uuid('workspace_id')
+        .notNull()
+        .references(() => workspaces.id, { onDelete: 'cascade' }),
+      slug: text('slug').notNull(),
+      status: text('status').default('draft').notNull(),
+      title: text('title').notNull(),
+      summary: text('summary').default('').notNull(),
+      intro: text('intro').default('').notNull(),
+      keyDetails: jsonb('key_details').notNull().default([]),
+      sections: jsonb('sections').notNull().default([]),
+      closing: text('closing').default('').notNull(),
+      voiceNote: text('voice_note').default('off').notNull(),
+      voiceGuidelinesUrl: text('voice_guidelines_url'),
+      screeningQuestion: text('screening_question'),
+      employmentType: text('employment_type').notNull(),
+      workMode: text('work_mode').notNull(),
+      locality: text('locality').notNull(),
+      region: text('region').default('').notNull(),
+      country: text('country').notNull(),
+      /** `{ min, max, currency, unit }` in whole units, or null for no stated pay. */
+      salary: jsonb('salary'),
+      position: integer('position').default(0).notNull(),
+      version: integer('version').default(1).notNull(),
+      openedAt: timestamp('opened_at', { withTimezone: true, mode: 'date' }),
+      closedAt: timestamp('closed_at', { withTimezone: true, mode: 'date' }),
+      createdBy: uuid('created_by'),
+      updatedBy: uuid('updated_by'),
+      createdAt: createdAt(),
+      updatedAt: updatedAt(),
+    },
+    (table) => [
+      unique('job_postings_workspace_id_id_unique').on(table.workspaceId, table.id),
+      unique('job_postings_workspace_slug_unique').on(table.workspaceId, table.slug),
+      check('job_postings_status_check', sql`${table.status} in ('draft', 'open', 'closed')`),
+      check(
+        'job_postings_slug_check',
+        sql`${table.slug} ~ '^[a-z0-9]+(-[a-z0-9]+)*$' and length(${table.slug}) between 2 and 80`,
+      ),
+      check('job_postings_title_check', sql`length(btrim(${table.title})) between 2 and 120`),
+      check(
+        'job_postings_voice_note_check',
+        sql`${table.voiceNote} in ('required', 'optional', 'off')`,
+      ),
+      check(
+        'job_postings_employment_type_check',
+        sql`${table.employmentType} in ('full_time', 'part_time', 'contract', 'temporary', 'internship')`,
+      ),
+      check(
+        'job_postings_work_mode_check',
+        sql`${table.workMode} in ('on_site', 'remote', 'hybrid')`,
+      ),
+      check('job_postings_country_check', sql`${table.country} ~ '^[A-Z]{2}$'`),
+      check(
+        'job_postings_blocks_check',
+        sql`jsonb_typeof(${table.keyDetails}) = 'array' and jsonb_typeof(${table.sections}) = 'array'`,
+      ),
+      check(
+        'job_postings_salary_check',
+        sql`${table.salary} is null or jsonb_typeof(${table.salary}) = 'object'`,
+      ),
+      // An open job has been opened; a draft never was.
+      check(
+        'job_postings_opened_check',
+        sql`(${table.status} <> 'open' or ${table.openedAt} is not null)`,
+      ),
+      index('job_postings_workspace_status_position_idx').on(
+        table.workspaceId,
+        table.status,
+        table.position,
+      ),
+      tenantPolicy('job_postings_tenant_policy', table.workspaceId),
+      backupReadPolicy('job_postings'),
+    ],
+  )
+  .enableRLS();
+
+/**
+ * One application from a site's careers page. Held as a `draft` while its
+ * files upload (the website proves it with a two-hour grant, kept only as a
+ * hash), then `submitted`. The job's title, screening question and voice
+ * note rule are copied in when it starts, so a later edit to the job never
+ * changes what the applicant answered. Not a lead: nothing that reads leads
+ * reads this table; only the Hiring routes do, behind `hiring.manage`.
+ */
+export const jobApplications = appSchema
+  .table(
+    'job_applications',
+    {
+      id: uuid('id').defaultRandom().primaryKey(),
+      workspaceId: uuid('workspace_id')
+        .notNull()
+        .references(() => workspaces.id, { onDelete: 'cascade' }),
+      jobPostingId: uuid('job_posting_id'),
+      jobTitle: text('job_title').notNull(),
+      screeningQuestion: text('screening_question'),
+      voiceNote: text('voice_note').notNull(),
+      status: text('status').default('draft').notNull(),
+      stage: text('stage').default('new').notNull(),
+      fullName: text('full_name').notNull(),
+      email: text('email').notNull(),
+      /** `lower(btrim(email))`, for the same email's other applications. */
+      emailNormalized: text('email_normalized').notNull(),
+      phone: text('phone').notNull(),
+      answers: jsonb('answers').notNull(),
+      consentVersion: text('consent_version').notNull(),
+      grantHash: text('grant_hash'),
+      grantExpiresAt: timestamp('grant_expires_at', { withTimezone: true, mode: 'date' }),
+      submittedAt: timestamp('submitted_at', { withTimezone: true, mode: 'date' }),
+      createdBy: uuid('created_by').notNull(),
+      version: integer('version').default(1).notNull(),
+      createdAt: createdAt(),
+      updatedAt: updatedAt(),
+    },
+    (table) => [
+      unique('job_applications_workspace_id_id_unique').on(table.workspaceId, table.id),
+      uniqueIndex('job_applications_grant_hash_unique')
+        .on(table.grantHash)
+        .where(sql`${table.grantHash} is not null`),
+      foreignKey({
+        name: 'job_applications_workspace_job_fk',
+        columns: [table.workspaceId, table.jobPostingId],
+        foreignColumns: [jobPostings.workspaceId, jobPostings.id],
+      }),
+      check('job_applications_status_check', sql`${table.status} in ('draft', 'submitted')`),
+      check(
+        'job_applications_stage_check',
+        sql`${table.stage} in ('new', 'shortlisted', 'hired', 'rejected')`,
+      ),
+      check(
+        'job_applications_voice_note_check',
+        sql`${table.voiceNote} in ('required', 'optional', 'off')`,
+      ),
+      check(
+        'job_applications_submitted_check',
+        sql`(${table.status} = 'submitted') = (${table.submittedAt} is not null)`,
+      ),
+      check('job_applications_answers_check', sql`jsonb_typeof(${table.answers}) = 'object'`),
+      check(
+        'job_applications_contact_check',
+        sql`length(${table.fullName}) between 1 and 120 and length(${table.email}) between 3 and 254 and length(${table.phone}) between 7 and 32`,
+      ),
+      index('job_applications_workspace_status_submitted_idx').on(
+        table.workspaceId,
+        table.status,
+        table.submittedAt,
+      ),
+      index('job_applications_workspace_email_idx').on(table.workspaceId, table.emailNormalized),
+      index('job_applications_workspace_job_idx').on(table.workspaceId, table.jobPostingId),
+      tenantPolicy('job_applications_tenant_policy', table.workspaceId),
+      backupReadPolicy('job_applications'),
+    ],
+  )
+  .enableRLS();
+
+/** Staff notes on an application, written once (no UPDATE or DELETE grant). */
+export const jobApplicationNotes = appSchema
+  .table(
+    'job_application_notes',
+    {
+      id: uuid('id').defaultRandom().primaryKey(),
+      workspaceId: uuid('workspace_id')
+        .notNull()
+        .references(() => workspaces.id, { onDelete: 'cascade' }),
+      applicationId: uuid('application_id').notNull(),
+      body: text('body').notNull(),
+      authorId: uuid('author_id').notNull(),
+      createdAt: createdAt(),
+    },
+    (table) => [
+      foreignKey({
+        name: 'job_application_notes_workspace_application_fk',
+        columns: [table.workspaceId, table.applicationId],
+        foreignColumns: [jobApplications.workspaceId, jobApplications.id],
+      }).onDelete('cascade'),
+      check('job_application_notes_body_check', sql`length(${table.body}) between 1 and 4000`),
+      index('job_application_notes_workspace_application_idx').on(
+        table.workspaceId,
+        table.applicationId,
+      ),
+      tenantPolicy('job_application_notes_tenant_policy', table.workspaceId),
+      backupReadPolicy('job_application_notes'),
+    ],
+  )
+  .enableRLS();
+
+// ---------------------------------------------------------------------------
 // Order tools and customer email
 // ---------------------------------------------------------------------------
 
@@ -1644,6 +1952,8 @@ const emailTemplateKeyList = quotedList([
   'sim_number_ready',
   'change_approved',
   'change_rejected',
+  'application_received',
+  'application_rejected',
 ]);
 /** Must match contracts' `BUILT_IN_AUTOMATION_KEYS`. */
 const automationKeyList = quotedList([
@@ -2428,6 +2738,37 @@ export const trackingChallenges = appSchema
   )
   .enableRLS();
 
+/** A reusable link to one submitted order. Only its keyed hash is stored. */
+export const trackingOrderLinks = appSchema
+  .table(
+    'tracking_order_links',
+    {
+      id: uuid('id').defaultRandom().primaryKey(),
+      workspaceId: uuid('workspace_id')
+        .notNull()
+        .references(() => workspaces.id, { onDelete: 'cascade' }),
+      leadId: uuid('lead_id').notNull(),
+      tokenHash: text('token_hash').notNull().unique(),
+      expiresAt: timestamp('expires_at', { withTimezone: true, mode: 'date' }).notNull(),
+      lastOpenedAt: timestamp('last_opened_at', { withTimezone: true, mode: 'date' }),
+      revokedAt: timestamp('revoked_at', { withTimezone: true, mode: 'date' }),
+      createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' })
+        .default(sql`clock_timestamp()`)
+        .notNull(),
+    },
+    (table) => [
+      foreignKey({
+        name: 'tracking_order_links_workspace_lead_fk',
+        columns: [table.workspaceId, table.leadId],
+        foreignColumns: [leads.workspaceId, leads.id],
+      }).onDelete('cascade'),
+      index('tracking_order_links_workspace_lead_idx').on(table.workspaceId, table.leadId),
+      tenantPolicy('tracking_order_links_tenant_policy', table.workspaceId),
+      backupReadPolicy('tracking_order_links'),
+    ],
+  )
+  .enableRLS();
+
 /**
  * A customer's request to change their order, made on the website's `/track`
  * and decided by staff. `requested` holds the values asked for: personal
@@ -2893,5 +3234,6 @@ export const schema = {
   automations,
   automationRuns,
   trackingChallenges,
+  trackingOrderLinks,
   changeRequests,
 };

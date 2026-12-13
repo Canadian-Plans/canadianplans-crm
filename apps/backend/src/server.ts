@@ -2,7 +2,7 @@ import {
   createErrorTrackerFromEnv,
   createOwnerAlertChannelFromEnv,
 } from '@canadian-plans/adapters';
-import { closeDatabase } from '@canadian-plans/db';
+import { closeDatabase, pingDatabase } from '@canadian-plans/db';
 
 import { createApp } from './app.js';
 import { isConnectionLevelError, logRequestError } from './http/logger.js';
@@ -15,6 +15,7 @@ import {
 import { createShutdownHandler, registerShutdownHandlers } from './shutdown.js';
 import { abortActiveAssistantTurns } from './routes/ai-assistant.js';
 import { registerProcessHandlers } from './process-handlers.js';
+import { startDbWatchdog } from './db-watchdog.js';
 
 const port = Number(process.env['PORT'] ?? 4000);
 
@@ -60,6 +61,27 @@ const shutdown = createShutdownHandler({
   exit: (code) => process.exit(code),
 });
 registerShutdownHandlers(shutdown);
+// A frozen database link (every pooled connection hung) is not an exception,
+// so nothing else ends the process; the watchdog exits non-zero and Railway
+// restarts the service with fresh connections. Off without DATABASE_URL.
+const stopForRestart = async () => {
+  await Promise.race([
+    new Promise<void>((resolve) => server.close(() => resolve())),
+    new Promise<void>((resolve) => setTimeout(resolve, 10_000).unref()),
+  ]);
+  await scheduler?.stop().catch(() => {});
+  // The pool is the stuck part: do not wait on it.
+  void closeDatabase().catch(() => {});
+};
+if (process.env['DATABASE_URL'] && process.env['DB_WATCHDOG'] !== 'off') {
+  startDbWatchdog({
+    ping: pingDatabase,
+    restart: () => {
+      void stopForRestart().finally(() => process.exit(1));
+    },
+  });
+}
+
 registerProcessHandlers({
   tracker: createErrorTrackerFromEnv(),
   // The graceful shutdown exits 0 on its own; an uncaught exception must

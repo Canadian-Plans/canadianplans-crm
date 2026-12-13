@@ -5,22 +5,10 @@ import { createDatabaseClient, type DatabaseClient } from '@canadian-plans/db';
 import { applyMigrations } from '@canadian-plans/db/migrations';
 
 import { DatabaseOperationalPruner } from '../src/retention/operational.js';
-
-function getDisposableTestDatabaseUrl(): string | undefined {
-  const migrationUrl = process.env.TEST_MIGRATION_DATABASE_URL;
-  const destructiveTestsEnabled = process.env.DB_TEST_ALLOW_DESTRUCTIVE === '1';
-  if (!migrationUrl && !destructiveTestsEnabled && !process.env.CI) return undefined;
-  if (!migrationUrl || !destructiveTestsEnabled) {
-    throw new Error(
-      'Database integration tests require TEST_MIGRATION_DATABASE_URL and DB_TEST_ALLOW_DESTRUCTIVE=1 together.',
-    );
-  }
-  const databaseName = decodeURIComponent(new URL(migrationUrl).pathname.slice(1));
-  if (!databaseName.endsWith('_test')) {
-    throw new Error('TEST_MIGRATION_DATABASE_URL must name a disposable database ending in _test.');
-  }
-  return migrationUrl;
-}
+import {
+  getDisposableTestDatabaseUrl,
+  TEST_RUNTIME_PASSWORD,
+} from '@canadian-plans/db/test-helpers';
 
 const migrationUrl = getDisposableTestDatabaseUrl();
 const databaseTest = migrationUrl ? describe : describe.skip;
@@ -32,7 +20,6 @@ const NOW = new Date('2026-10-22T12:00:00.000Z');
 const HOUR = 60 * 60 * 1000;
 const DAY = 24 * HOUR;
 const daysAgo = (days: number) => new Date(NOW.getTime() - days * DAY);
-const TEST_RUNTIME_PASSWORD = 'local_ci_runtime_password';
 
 // The prune function removes only operational rows past their window, and only
 // for the workspace of the caller's own tenant transaction.
@@ -97,6 +84,12 @@ databaseTest('operational retention (app.prune_operational_rows)', () => {
       returning id
     `;
     if (!lead) throw new Error('the lead was not inserted');
+    await admin`
+      insert into app.tracking_order_links (workspace_id, lead_id, token_hash, expires_at)
+      values
+        (${WORKSPACE}, ${lead.id}, ${'a'.repeat(64)}, ${daysAgo(31)}),
+        (${WORKSPACE}, ${lead.id}, ${'b'.repeat(64)}, ${daysAgo(29)})
+    `;
     const automationRun = (reason: string, createdAt: Date) => admin`
       insert into app.automation_runs (workspace_id, automation_key, lead_id, outcome, reason, created_at)
       values (${WORKSPACE}, 'order_received', ${lead.id}, 'skipped', ${reason}, ${createdAt})
@@ -205,6 +198,7 @@ databaseTest('operational retention (app.prune_operational_rows)', () => {
     expect(result).toContainEqual({ tableName: 'automation_runs', deleted: 2 });
     expect(result).toContainEqual({ tableName: 'automation_timers', deleted: 2 });
     expect(result).toContainEqual({ tableName: 'tracking_challenges', deleted: 1 });
+    expect(result).toContainEqual({ tableName: 'tracking_order_links', deleted: 1 });
     expect(result).toContainEqual({ tableName: 'ai_turns', deleted: 1 });
     expect(result.map((row) => row.tableName).sort()).toEqual(
       [
@@ -217,6 +211,7 @@ databaseTest('operational retention (app.prune_operational_rows)', () => {
         'outbox_job_alerts',
         'outbox_jobs',
         'tracking_challenges',
+        'tracking_order_links',
       ].sort(),
     );
     const remaining = await admin<{ dedupe_key: string }[]>`

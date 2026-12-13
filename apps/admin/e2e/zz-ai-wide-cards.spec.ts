@@ -57,6 +57,8 @@ async function siteKey(request: APIRequestContext, workspaceId: string): Promise
   if (known) return known;
   const made = await staff(request, 'POST', workspaceId, '/service-credentials', {
     scopes: ['leads:write'],
+    // Every registered type: these journeys send more than one (issue #84).
+    leadTypes: ['internet', 'mobility', 'sim_order', 'partner_application', 'contact_message'],
   });
   expect(made.status).toBe(201);
   const secret = createServiceCredentialResponseSchema.parse(made.json).secret;
@@ -290,7 +292,12 @@ test('a move blocked by missing documents makes no card, says why and links to t
   ).toBeVisible();
   await expect(page.getByRole('textbox', { name: 'Ask a question' })).toBeEnabled();
   await expect(page.getByRole('region', { name: /^(Confirm|Review)/ })).toHaveCount(0);
-  // The lead's source card under the answer links to its page.
+  // The lead's source card under the answer links to its page, once the
+  // folded "Sources checked" list is opened.
+  await page
+    .getByRole('region', { name: 'Sources checked' })
+    .getByText(/^Sources checked/)
+    .click();
   await expect(page.getByRole('link', { name: /^MS-\d+$/ })).toHaveAttribute(
     'href',
     `/w/getcanadasim/leads/${id}`,
