@@ -25,6 +25,8 @@ const messages: Partial<Record<ApiErrorCode, string>> = {
   terms_version_unsupported: 'The accepted terms do not match the quoted terms.',
   persistence_unavailable: 'The order could not be saved. Retry with the same idempotency key.',
   order_not_found: 'The order does not exist in this workspace.',
+  order_link_invalid: 'This order link has expired or is unavailable.',
+  verification_required: 'Verify your email to request a change to your order.',
   job_not_found: 'The job does not exist in this workspace.',
   job_not_retryable: 'Only definitively failed jobs can be retried.',
   job_not_uncertain: 'Only jobs with an uncertain outcome can be resolved.',
@@ -109,6 +111,22 @@ const messages: Partial<Record<ApiErrorCode, string>> = {
     'Tasks without a lead are not available on this site yet. Add the task on a lead.',
   ai_models_unavailable:
     'Ask AI models cannot be saved just now; `details.reason` says why (`storage` or `catalogue`).',
+  lead_type_not_permitted:
+    'This site key is not permitted to send this lead type. Nothing was saved.',
+  credential_lead_types_unavailable:
+    'Site keys cannot be issued until the database update for lead types (migration 0045) is applied.',
+  job_posting_not_found: 'The job post does not exist on this site.',
+  job_posting_slug_taken: 'Another job post on this site already uses this address.',
+  job_posting_slug_locked: 'A job that has been open keeps its address, so shared links work.',
+  job_posting_limit: 'This site already has the most job posts it may keep.',
+  job_not_open: 'This job is not accepting applications.',
+  application_not_found: 'No application matches this grant.',
+  application_incomplete: 'The application is missing a file; `details.missing` names it.',
+  application_expired: 'This application was not finished in time. Start again.',
+  application_submitted: 'This application is already submitted; its files can no longer change.',
+  screening_question_changed:
+    "The job's screening question changed; `details.question` is the current one. Ask again.",
+  hiring_unavailable: 'Hiring is not available on this site until its database update is applied.',
   rate_limited: 'Too many requests just now. Try again shortly.',
   export_too_large:
     'Too many leads for one export; `details` gives the count and the most one export holds. Narrow the filters.',

@@ -45,22 +45,26 @@ export class TrackingService {
   }
 
   /**
-   * Queues a code only when the email has an order on the site to track.
-   * Resolves the same way either way, never revealing a match; does nothing
-   * when tracking is unconfigured.
+   * Queues a code only when the email has an order on the site to track, and
+   * says which: the website tells the customer when there is none (an owner
+   * decision of December 2026). Does nothing when tracking is unconfigured.
    */
-  async requestCode(input: WebsiteScope & { email: string }): Promise<void> {
+  async requestCode(
+    input: WebsiteScope & { email: string },
+  ): Promise<'queued' | 'no_orders' | 'off'> {
     const secret = this.dependencies.secret;
-    if (secret === undefined) return;
+    if (secret === undefined) return 'off';
 
     const scope = { workspaceId: input.workspaceId, actorId: input.actorId };
     const normalizedEmail = normalizeTrackingEmail(input.email);
-    if (!(await this.dependencies.store.hasTrackableLeads({ ...scope, normalizedEmail }))) return;
+    if (!(await this.dependencies.store.hasTrackableLeads({ ...scope, normalizedEmail }))) {
+      return 'no_orders';
+    }
 
     const code = generateTrackingCode();
     const now = this.now();
     const challengeId = crypto.randomUUID();
-    await this.dependencies.store.createChallengeAndQueue({
+    const queued = await this.dependencies.store.createChallengeAndQueue({
       ...scope,
       challengeId,
       normalizedEmail,
@@ -71,6 +75,7 @@ export class TrackingService {
       expiresAt: new Date(now.getTime() + TRACKING_CODE_TTL_MS),
       now,
     });
+    return queued === 'no_leads' ? 'no_orders' : 'queued';
   }
 
   /** Consumes the email's newest code; a right one yields a 30-minute grant. */
@@ -109,12 +114,19 @@ export class TrackingService {
     return identity?.workspaceId === workspaceId ? identity : undefined;
   }
 
-  /** The verified email's orders on the site, newest first. */
+  async redeemOrderLink(scope: WebsiteScope, token: string) {
+    const secret = this.dependencies.secret;
+    if (secret === undefined || !/^gtol_[A-Za-z0-9_-]{43}$/.test(token)) return undefined;
+    return this.dependencies.store.redeemOrderLink({ ...scope, token, secret, now: this.now() });
+  }
+
+  /** Orders on the site permitted by the grant, newest first. */
   async listOrders(scope: WebsiteScope, identity: TrackingGrantIdentity): Promise<TrackingOrder[]> {
     if (identity.workspaceId !== scope.workspaceId) return [];
     return this.dependencies.store.listOrders({
       ...scope,
       normalizedEmail: identity.normalizedEmail,
+      ...(identity.leadId ? { leadId: identity.leadId } : {}),
     });
   }
 
@@ -125,10 +137,12 @@ export class TrackingService {
     reference: string,
   ): Promise<TrackedLeadRef | undefined> {
     if (identity.workspaceId !== scope.workspaceId) return undefined;
-    return this.dependencies.store.resolveLead({
+    const lead = await this.dependencies.store.resolveLead({
       ...scope,
       normalizedEmail: identity.normalizedEmail,
       reference,
+      ...(identity.leadId ? { leadId: identity.leadId } : {}),
     });
+    return identity.leadId && lead?.leadId !== identity.leadId ? undefined : lead;
   }
 }

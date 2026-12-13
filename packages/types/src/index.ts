@@ -11,7 +11,9 @@ const tuple = <const Values extends readonly string[]>(...values: Values): Value
  * Staff roles within one workspace (one website). `owner` holds every action;
  * `leads` works the CRM inbox; `orders`, `partners`, `finance` and `content`
  * map to Get Canada Sim's admin sections; `viewer` reads without contact
- * details. Site access is the membership itself — a role never crosses sites.
+ * details; `hiring` works the site's job posts and applications (Hiring) and
+ * nothing else. Site access is the membership itself — a role never crosses
+ * sites.
  */
 export const staffRoleNames = tuple(
   'owner',
@@ -21,6 +23,7 @@ export const staffRoleNames = tuple(
   'finance',
   'content',
   'viewer',
+  'hiring',
 );
 export type StaffRoleName = (typeof staffRoleNames)[number];
 
@@ -58,9 +61,6 @@ export type LeadStatus = (typeof leadStatuses)[number];
  */
 export const websiteScopeNames = tuple('leads:write', 'uploads:customer', 'tracking');
 export type WebsiteScopeName = (typeof websiteScopeNames)[number];
-
-/** Distinguishes how a request authenticated, so a staff-only route can refuse a website caller. */
-export const callerTypes = tuple('staff', 'website', 'machine');
 
 /**
  * Scopes a verified machine identity may hold. Scheduler identities in the

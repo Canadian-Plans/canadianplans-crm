@@ -106,6 +106,24 @@ const counts: AnalyticsResponse = {
     { key: 'google', total: 7 },
     { key: '(none)', total: 5 },
   ],
+  cities: [
+    { key: 'Saskatoon', total: 6, won: 3 },
+    { key: 'Edmonton', total: 4, won: 1 },
+  ],
+  sourceSales: [
+    { key: 'google', total: 7, won: 2 },
+    { key: '(none)', total: 5, won: 1 },
+  ],
+  timeToWin: {
+    won: 3,
+    medianDays: 2.5,
+    buckets: [
+      { key: 'same_day', total: 1 },
+      { key: '1_3', total: 1 },
+      { key: '4_7', total: 1 },
+    ],
+  },
+  firstResponse: { leads: 12, medianHours: 3, withinHour: 4, withinDay: 10, never: 2 },
   partners: [{ code: 'PT-7', name: 'Maple Study Abroad', total: 2 }],
   mix: {
     plans: [
@@ -353,6 +371,9 @@ describe('Dashboard analytics', () => {
     render(<Dashboard workspaceSlug="getcanadasim" />);
     await screen.findByRole('heading', { name: 'New orders' });
     fireEvent.click(screen.getByRole('button', { name: /choose a custom range/ }));
+    // Each month is a labelled group of day buttons, not an ARIA grid.
+    expect(screen.queryByRole('grid')).toBeNull();
+    expect(screen.getAllByRole('group', { name: /^[A-Za-z]+ \d{4}$/ }).length).toBeGreaterThan(0);
     fireEvent.change(await screen.findByLabelText('From'), { target: { value: '2026-09-01' } });
     fireEvent.change(screen.getByLabelText('To'), { target: { value: '2026-08-01' } });
     expect(screen.getByRole('button', { name: 'Apply range' })).toHaveProperty('disabled', true);

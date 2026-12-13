@@ -6,6 +6,7 @@ import {
   memberships,
   roles,
   staffAccessSnapshot,
+  type TenantTransaction,
   withActorTx,
   withTenantTx,
 } from '@canadian-plans/db';
@@ -14,12 +15,14 @@ import {
   staffPermissionNameSchema,
   staffRoleNameSchema,
   type AssignableMember,
+  type PendingInvitation,
   type StaffWorkspace,
 } from '@canadian-plans/contracts';
 import { permissionEffects, type StaffRoleName } from '@canadian-plans/types';
 import { z } from 'zod';
 
 import type { StaffAccessSnapshot, StaffAccessStore } from './authorization.js';
+import { queueStaffInvitationEmail } from './invitation-email.js';
 
 const permissionEffectSchema = z.enum(permissionEffects);
 
@@ -53,7 +56,47 @@ export interface InviteStaffInput {
   requestId: string;
 }
 
-export type RevokeResult = 'revoked' | 'already_revoked' | 'not_found' | 'self';
+export type RevokeResult =
+  | 'revoked'
+  | 'already_revoked'
+  | 'not_found'
+  | 'self'
+  /** The caller is no longer an active owner, so may no longer remove anyone. */
+  | 'forbidden'
+  /** Removing this owner would leave the site without one. */
+  | 'last_owner';
+
+/** What changing a member's roles came to. */
+export type SetMemberRolesResult =
+  | 'updated'
+  | 'not_found'
+  /** Owners do not change their own roles, so no one demotes themselves by mistake. */
+  | 'self'
+  /** The caller is no longer an active owner. */
+  | 'forbidden'
+  /** Taking the owner role away would leave the site without one. */
+  | 'last_owner';
+
+/** The owner's view of the team: invitations not yet accepted and members' roles (Settings → Team). */
+export interface StaffInvitationStore {
+  /** Owner: replaces an active member's roles, audited. */
+  setMemberRoles(input: {
+    actorId: string;
+    workspaceId: string;
+    membershipId: string;
+    roleNames: readonly StaffRoleName[];
+    requestId: string;
+  }): Promise<SetMemberRolesResult>;
+  /** Owner: invitations not yet accepted and still claimable. */
+  listInvitations(input: { actorId: string; workspaceId: string }): Promise<PendingInvitation[]>;
+  /** Owner: emails a pending invitation again; its 14 days are not reset. */
+  resendInvitation(input: {
+    actorId: string;
+    workspaceId: string;
+    membershipId: string;
+    requestId: string;
+  }): Promise<'queued' | 'not_found'>;
+}
 
 export interface StaffStore extends StaffAccessStore {
   bootstrapStaff(input: BootstrapStaffInput): Promise<StaffWorkspace[]>;
@@ -81,7 +124,47 @@ type StaffDatabase = Pick<DatabaseClient, 'withActorTx' | 'withTenantTx' | 'staf
 
 const defaultStaffDatabase: StaffDatabase = { withActorTx, withTenantTx, staffAccessSnapshot };
 
-export class DatabaseStaffStore implements StaffStore {
+/** The site's invitations not yet accepted and still claimable, newest first. */
+async function pendingInvitationsIn(
+  tx: TenantTransaction,
+  workspaceId: string,
+): Promise<PendingInvitation[]> {
+  const rows = await tx.execute<{
+    [key: string]: unknown;
+    membershipId: string;
+    email: string;
+    roles: string[];
+    invitedAt: string | Date;
+  }>(sql`
+    select m.id as "membershipId", m.invited_email as "email",
+      coalesce(array_agg(r.name order by r.name) filter (where r.name is not null), '{}') as "roles",
+      m.created_at as "invitedAt"
+    from app.memberships m
+    left join app.membership_roles mr
+      on mr.workspace_id = m.workspace_id and mr.membership_id = m.id
+    left join app.roles r on r.workspace_id = mr.workspace_id and r.id = mr.role_id
+    where m.workspace_id = ${workspaceId}
+      and m.membership_type = 'staff' and m.status = 'pending'
+      and m.invited_email is not null
+      and m.created_at > now() - make_interval(days => ${INVITATION_TTL_DAYS})
+    group by m.id
+    order by m.created_at desc, m.id
+  `);
+  return rows.map((row) => {
+    const invitedAt = new Date(row.invitedAt);
+    return {
+      membershipId: row.membershipId,
+      email: row.email,
+      roles: row.roles.map((role) => staffRoleNameSchema.parse(role)),
+      invitedAt: invitedAt.toISOString(),
+      expiresAt: new Date(
+        invitedAt.getTime() + INVITATION_TTL_DAYS * 24 * 60 * 60 * 1000,
+      ).toISOString(),
+    };
+  });
+}
+
+export class DatabaseStaffStore implements StaffStore, StaffInvitationStore {
   constructor(private readonly database: StaffDatabase = defaultStaffDatabase) {}
 
   async bootstrapStaff(input: BootstrapStaffInput): Promise<StaffWorkspace[]> {
@@ -164,9 +247,15 @@ export class DatabaseStaffStore implements StaffStore {
             membershipType: 'staff',
             status: 'pending',
           })
-          .returning({ id: memberships.id });
+          .returning({ id: memberships.id, createdAt: memberships.createdAt });
         if (!membership) throw new Error('membership insert did not return an id');
 
+        // A role added after a site was set up (Hiring, 13 Dec 2026) has no
+        // row there yet: create the ones this invitation names, once.
+        await tx
+          .insert(roles)
+          .values(input.roleNames.map((name) => ({ workspaceId: input.workspaceId, name })))
+          .onConflictDoNothing({ target: [roles.workspaceId, roles.name] });
         const roleRows = await tx
           .select({ id: roles.id, name: roles.name })
           .from(roles)
@@ -193,6 +282,18 @@ export class DatabaseStaffStore implements StaffStore {
           requestId: input.requestId,
           after: { status: 'pending', roles: input.roleNames },
         });
+        // The invitation email, in the same transaction: no invitation without
+        // its mail, no mail for an invitation that rolled back.
+        await queueStaffInvitationEmail(tx, {
+          workspaceId: input.workspaceId,
+          actorId: input.actorId,
+          membershipId: membership.id,
+          toAddress: input.normalizedEmail,
+          roles: input.roleNames,
+          invitedAt: membership.createdAt,
+          ttlDays: INVITATION_TTL_DAYS,
+          dedupeSuffix: '0',
+        });
 
         return membership.id;
       },
@@ -208,6 +309,29 @@ export class DatabaseStaffStore implements StaffStore {
     return this.database.withTenantTx(
       { actorId: input.actorId, workspaceId: input.workspaceId },
       async (tx) => {
+        // Serialised per site: the site's active owners are locked (in id
+        // order, so two removals cannot wait on each other) before anything is
+        // decided, so two owners removing each other at once take turns, and
+        // the second finds its own membership already revoked. Removing a
+        // member is an owner's action (`staff.remove`), checked before this
+        // transaction began and checked again here against the locked rows.
+        const owners = await tx.execute<{ id: string; userId: string | null }>(sql`
+          select m.id, m.user_id as "userId"
+          from app.memberships m
+          where m.workspace_id = ${input.workspaceId}
+            and m.membership_type = 'staff' and m.status = 'active'
+            and exists (
+              select 1
+              from app.membership_roles mr
+              join app.roles r on r.workspace_id = mr.workspace_id and r.id = mr.role_id
+              where mr.workspace_id = m.workspace_id and mr.membership_id = m.id
+                and r.name = 'owner'
+            )
+          order by m.id
+          for update of m
+        `);
+        if (!owners.some((owner) => owner.userId === input.actorId)) return 'forbidden';
+
         const [target] = await tx
           .select({ id: memberships.id, status: memberships.status, userId: memberships.userId })
           .from(memberships)
@@ -222,6 +346,12 @@ export class DatabaseStaffStore implements StaffStore {
         if (!target) return 'not_found';
         if (target.userId === input.actorId) return 'self';
         if (target.status === 'revoked') return 'already_revoked';
+        if (
+          owners.some((owner) => owner.id === target.id) &&
+          !owners.some((owner) => owner.id !== target.id)
+        ) {
+          return 'last_owner';
+        }
 
         await tx
           .update(memberships)
@@ -244,6 +374,116 @@ export class DatabaseStaffStore implements StaffStore {
           after: { status: 'revoked' },
         });
         return 'revoked';
+      },
+    );
+  }
+
+  async setMemberRoles(input: {
+    actorId: string;
+    workspaceId: string;
+    membershipId: string;
+    roleNames: readonly StaffRoleName[];
+    requestId: string;
+  }): Promise<SetMemberRolesResult> {
+    return this.database.withTenantTx(
+      { actorId: input.actorId, workspaceId: input.workspaceId },
+      async (tx) => {
+        // The site's active owners are locked first, as revokeStaff does, so
+        // two owners changing each other at once take turns and the site
+        // always keeps one. `staff.roles.manage` was checked before this
+        // transaction and is checked again here against the locked rows.
+        const owners = await tx.execute<{ id: string; userId: string | null }>(sql`
+          select m.id, m.user_id as "userId"
+          from app.memberships m
+          where m.workspace_id = ${input.workspaceId}
+            and m.membership_type = 'staff' and m.status = 'active'
+            and exists (
+              select 1
+              from app.membership_roles mr
+              join app.roles r on r.workspace_id = mr.workspace_id and r.id = mr.role_id
+              where mr.workspace_id = m.workspace_id and mr.membership_id = m.id
+                and r.name = 'owner'
+            )
+          order by m.id
+          for update of m
+        `);
+        if (!owners.some((owner) => owner.userId === input.actorId)) return 'forbidden';
+
+        const [target] = await tx
+          .select({ id: memberships.id, userId: memberships.userId })
+          .from(memberships)
+          .where(
+            and(
+              eq(memberships.workspaceId, input.workspaceId),
+              eq(memberships.id, input.membershipId),
+              eq(memberships.membershipType, 'staff'),
+              eq(memberships.status, 'active'),
+            ),
+          )
+          .limit(1);
+        if (!target) return 'not_found';
+        if (target.userId === input.actorId) return 'self';
+        const wasOwner = owners.some((owner) => owner.id === target.id);
+        if (
+          wasOwner &&
+          !input.roleNames.includes('owner') &&
+          !owners.some((owner) => owner.id !== target.id)
+        ) {
+          return 'last_owner';
+        }
+
+        const before = await tx.execute<{ name: StaffRoleName }>(sql`
+          select r.name::text as name
+          from app.membership_roles mr
+          join app.roles r on r.workspace_id = mr.workspace_id and r.id = mr.role_id
+          where mr.workspace_id = ${input.workspaceId} and mr.membership_id = ${target.id}
+          order by r.name
+        `);
+
+        // A role added after the site was set up has no row there yet.
+        await tx
+          .insert(roles)
+          .values(input.roleNames.map((name) => ({ workspaceId: input.workspaceId, name })))
+          .onConflictDoNothing({ target: [roles.workspaceId, roles.name] });
+        const roleRows = await tx
+          .select({ id: roles.id })
+          .from(roles)
+          .where(
+            and(
+              eq(roles.workspaceId, input.workspaceId),
+              inArray(roles.name, [...input.roleNames]),
+            ),
+          );
+        if (roleRows.length !== new Set(input.roleNames).size) {
+          throw new Error('workspace role seed is incomplete');
+        }
+        await tx
+          .delete(membershipRoles)
+          .where(
+            and(
+              eq(membershipRoles.workspaceId, input.workspaceId),
+              eq(membershipRoles.membershipId, target.id),
+            ),
+          );
+        await tx.insert(membershipRoles).values(
+          roleRows.map((role) => ({
+            workspaceId: input.workspaceId,
+            membershipId: target.id,
+            roleId: role.id,
+          })),
+        );
+        await tx.insert(auditEvents).values({
+          workspaceId: input.workspaceId,
+          actorId: input.actorId,
+          actorLabel: 'staff actor',
+          action: 'membership.roles_changed',
+          entity: 'membership',
+          entityId: target.id,
+          requestId: input.requestId,
+          before: { roles: before.map((row) => row.name) },
+          after: { roles: [...input.roleNames] },
+        });
+        return 'updated';
       },
     );
   }
@@ -297,6 +537,47 @@ export class DatabaseStaffStore implements StaffStore {
       );
     }
     return renamed;
+  }
+
+  listInvitations(input: { actorId: string; workspaceId: string }): Promise<PendingInvitation[]> {
+    return this.database.withTenantTx(input, (tx) => pendingInvitationsIn(tx, input.workspaceId));
+  }
+
+  async resendInvitation(input: {
+    actorId: string;
+    workspaceId: string;
+    membershipId: string;
+    requestId: string;
+  }): Promise<'queued' | 'not_found'> {
+    return this.database.withTenantTx(
+      { actorId: input.actorId, workspaceId: input.workspaceId },
+      async (tx) => {
+        const [invitation] = (await pendingInvitationsIn(tx, input.workspaceId)).filter(
+          (row) => row.membershipId === input.membershipId,
+        );
+        if (!invitation) return 'not_found';
+        await queueStaffInvitationEmail(tx, {
+          workspaceId: input.workspaceId,
+          actorId: input.actorId,
+          membershipId: invitation.membershipId,
+          toAddress: invitation.email,
+          roles: invitation.roles,
+          invitedAt: new Date(invitation.invitedAt),
+          ttlDays: INVITATION_TTL_DAYS,
+          dedupeSuffix: input.requestId,
+        });
+        await tx.insert(auditEvents).values({
+          workspaceId: input.workspaceId,
+          actorId: input.actorId,
+          actorLabel: 'staff actor',
+          action: 'membership.invitation_resent',
+          entity: 'membership',
+          entityId: invitation.membershipId,
+          requestId: input.requestId,
+        });
+        return 'queued';
+      },
+    );
   }
 
   listAssignableMembers(workspaceId: string, actorId: string): Promise<AssignableMember[]> {

@@ -1,30 +1,22 @@
 import { and, eq, isNull } from 'drizzle-orm';
-import { leads, withTenantTx } from '@canadian-plans/db';
-import type { DocumentParentType } from '@canadian-plans/contracts';
+import { jobApplications, leads, withTenantTx } from '@canadian-plans/db';
+import { DEFAULT_DOCUMENT_TYPE_KEYS, type DocumentParentType } from '@canadian-plans/contracts';
 
 import type { DocumentContextResolver } from './service.js';
 
 type DocumentDatabase = Pick<import('@canadian-plans/db').DatabaseClient, 'withTenantTx'>;
 
 /**
- * Document kinds a lead may attach until the lead-type registry (phase 1)
- * supplies a per-type checklist. Kept deliberately narrow: identity and
- * immigration documents the current intake forms actually collect.
+ * Document kinds a lead may attach, whatever its type. Kept deliberately
+ * narrow: identity and immigration documents the intake forms collect.
  */
-export const DEFAULT_LEAD_DOCUMENT_TYPES: readonly string[] = [
-  'passport',
-  'visa',
-  'study_permit',
-  'work_permit',
-  'drivers_licence',
-  'provincial_id',
-];
+export const DEFAULT_LEAD_DOCUMENT_TYPES: readonly string[] = DEFAULT_DOCUMENT_TYPE_KEYS;
 
 /**
  * Reads the document context from the tenant DB. Everything runs under tenant
  * RLS, so a parent belonging to another workspace simply returns nothing
- * (`found: false`). Only leads carry documents today; orders arrive in phase 3
- * and will resolve through the lead they belong to.
+ * (`found: false`). Only leads carry documents: an order is a lead's order
+ * details, not a record of its own.
  */
 export class DatabaseDocumentContextResolver implements DocumentContextResolver {
   constructor(private readonly database: DocumentDatabase = { withTenantTx }) {}
@@ -35,6 +27,7 @@ export class DatabaseDocumentContextResolver implements DocumentContextResolver 
     recordType: DocumentParentType;
     recordId: string;
   }): Promise<{ found: false } | { found: true; allowed: readonly string[] }> {
+    if (input.recordType === 'job_application') return this.resolveApplication(input);
     if (input.recordType !== 'lead') return { found: false };
     return this.database.withTenantTx(
       { workspaceId: input.workspaceId, actorId: input.actorId },
@@ -52,6 +45,38 @@ export class DatabaseDocumentContextResolver implements DocumentContextResolver 
           .limit(1);
         if (!lead) return { found: false };
         return { found: true, allowed: DEFAULT_LEAD_DOCUMENT_TYPES };
+      },
+    );
+  }
+
+  /**
+   * A started (not yet submitted) job application takes its CV and, unless
+   * its job asks for none, a voice note. A submitted one takes nothing more.
+   */
+  private async resolveApplication(input: {
+    workspaceId: string;
+    actorId: string;
+    recordId: string;
+  }): Promise<{ found: false } | { found: true; allowed: readonly string[] }> {
+    return this.database.withTenantTx(
+      { workspaceId: input.workspaceId, actorId: input.actorId },
+      async (tx) => {
+        const [application] = await tx
+          .select({ voiceNote: jobApplications.voiceNote })
+          .from(jobApplications)
+          .where(
+            and(
+              eq(jobApplications.workspaceId, input.workspaceId),
+              eq(jobApplications.id, input.recordId),
+              eq(jobApplications.status, 'draft'),
+            ),
+          )
+          .limit(1);
+        if (!application) return { found: false };
+        return {
+          found: true,
+          allowed: application.voiceNote === 'off' ? ['cv'] : ['cv', 'voice_note'],
+        };
       },
     );
   }

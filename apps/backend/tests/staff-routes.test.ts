@@ -4,6 +4,8 @@ import {
   apiErrorResponseSchema,
   codePropertyCatalog,
   inviteStaffResponseSchema,
+  listInvitationsResponseSchema,
+  resendInvitationResponseSchema,
   listAssignableMembersResponseSchema,
   listWorkspaceJobsResponseSchema,
   listWorkspaceLeadsResponseSchema,
@@ -25,6 +27,8 @@ import type {
   BootstrapStaffInput,
   InviteStaffInput,
   RevokeResult,
+  SetMemberRolesResult,
+  StaffInvitationStore,
   StaffStore,
 } from '../src/staff/store.js';
 import type { WebsiteCredentialStore } from '../src/website/store.js';
@@ -174,7 +178,15 @@ class TokenVerifier implements StaffSessionVerifier {
   }
 }
 
-class MemoryStaffStore implements StaffStore {
+const PENDING = {
+  membershipId: '40000000-0000-4000-8000-0000000000a1',
+  email: 'pending@example.test',
+  roles: ['leads' as const],
+  invitedAt: '2026-12-13T10:00:00.000Z',
+  expiresAt: '2026-12-27T10:00:00.000Z',
+};
+
+class MemoryStaffStore implements StaffStore, StaffInvitationStore {
   access: StaffAccessSnapshot = {
     membershipId: MEMBERSHIP,
     status: 'active',
@@ -185,6 +197,9 @@ class MemoryStaffStore implements StaffStore {
   revokeStaff = vi.fn(async (): Promise<RevokeResult> => 'revoked');
   listAssignableMembers = vi.fn(async () => sampleMembers);
   setDisplayName = vi.fn(async () => 1);
+  listInvitations = vi.fn(async () => [PENDING]);
+  resendInvitation = vi.fn(async (): Promise<'queued' | 'not_found'> => 'queued');
+  setMemberRoles = vi.fn(async (): Promise<SetMemberRolesResult> => 'updated');
 
   async bootstrapStaff(_input: BootstrapStaffInput) {
     return this.access.status === 'active' ? [workspace] : [];
@@ -213,6 +228,7 @@ beforeEach(async () => {
     staff: {
       sessionVerifier: verifier,
       store,
+      invitationStore: store,
       credentialStore: noopCredentialStore,
       leadStore,
       jobStore,
@@ -344,6 +360,44 @@ describe('protected staff routes', () => {
     expect(response.status).toBe(201);
     expect(inviteStaffResponseSchema.parse(await response.json()).status).toBe('pending');
     expect(store.inviteStaff).toHaveBeenCalledOnce();
+  });
+
+  it('lists pending invitations for an owner', async () => {
+    const response = await fetch(`${baseUrl}/api/v1/staff/workspaces/${WORKSPACE}/invitations`, {
+      headers: { authorization: 'Bearer token' },
+    });
+    expect(response.status).toBe(200);
+    expect(listInvitationsResponseSchema.parse(await response.json()).invitations).toEqual([
+      PENDING,
+    ]);
+    expect(store.listInvitations).toHaveBeenCalledWith({ actorId: ACTOR, workspaceId: WORKSPACE });
+  });
+
+  it('denies a non-owner the invitation list and the resend, with no store call', async () => {
+    store.access = { ...store.access, roles: ['leads'] };
+    const list = await fetch(`${baseUrl}/api/v1/staff/workspaces/${WORKSPACE}/invitations`, {
+      headers: { authorization: 'Bearer token' },
+    });
+    const resend = await fetch(
+      `${baseUrl}/api/v1/staff/workspaces/${WORKSPACE}/invitations/${PENDING.membershipId}/resend`,
+      { method: 'POST', headers: { authorization: 'Bearer token' } },
+    );
+    expect(list.status).toBe(403);
+    expect(resend.status).toBe(403);
+    expect(store.listInvitations).not.toHaveBeenCalled();
+    expect(store.resendInvitation).not.toHaveBeenCalled();
+  });
+
+  it('resends a pending invitation, and answers 404 for one that is gone', async () => {
+    const path = `${baseUrl}/api/v1/staff/workspaces/${WORKSPACE}/invitations/${PENDING.membershipId}/resend`;
+    const sent = await fetch(path, { method: 'POST', headers: { authorization: 'Bearer token' } });
+    expect(sent.status).toBe(202);
+    expect(resendInvitationResponseSchema.parse(await sent.json()).membershipId).toBe(
+      PENDING.membershipId,
+    );
+    store.resendInvitation.mockResolvedValueOnce('not_found');
+    const gone = await fetch(path, { method: 'POST', headers: { authorization: 'Bearer token' } });
+    expect(gone.status).toBe(404);
   });
 
   it('lists active members as assignee options for any workspace reader', async () => {
@@ -553,5 +607,59 @@ describe('protected staff routes', () => {
 
     expect(response.status).toBe(403);
     expect(jobStore.listCalls).toEqual([]);
+  });
+});
+
+describe('PUT /workspaces/:workspaceId/memberships/:membershipId/roles', () => {
+  const TARGET = '00000000-0000-4000-8000-0000000000aa';
+  const put = (body: unknown) =>
+    fetch(`${baseUrl}/api/v1/staff/workspaces/${WORKSPACE}/memberships/${TARGET}/roles`, {
+      method: 'PUT',
+      headers: { authorization: 'Bearer token', 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+  it("replaces a member's roles for an owner", async () => {
+    const response = await put({ roles: ['leads', 'hiring'] });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      membershipId: TARGET,
+      roles: ['leads', 'hiring'],
+    });
+    expect(store.setMemberRoles).toHaveBeenCalledWith(
+      expect.objectContaining({
+        actorId: ACTOR,
+        workspaceId: WORKSPACE,
+        membershipId: TARGET,
+        roleNames: ['leads', 'hiring'],
+      }),
+    );
+  });
+
+  it('refuses anyone who is not an owner, before touching the store', async () => {
+    store.access = { ...store.access, roles: ['leads'] };
+    const response = await put({ roles: ['viewer'] });
+    expect(response.status).toBe(403);
+    expect(store.setMemberRoles).not.toHaveBeenCalled();
+  });
+
+  it('refuses an empty, repeated or unknown role list', async () => {
+    for (const body of [{ roles: [] }, { roles: ['leads', 'leads'] }, { roles: ['admin'] }, {}]) {
+      expect((await put(body)).status).toBe(400);
+    }
+    expect(store.setMemberRoles).not.toHaveBeenCalled();
+  });
+
+  it('maps the store outcomes: missing member, own roles, last owner, no longer owner', async () => {
+    const cases: [SetMemberRolesResult, number][] = [
+      ['not_found', 404],
+      ['self', 400],
+      ['last_owner', 400],
+      ['forbidden', 403],
+    ];
+    for (const [result, status] of cases) {
+      store.setMemberRoles.mockResolvedValueOnce(result);
+      expect((await put({ roles: ['viewer'] })).status).toBe(status);
+    }
   });
 });

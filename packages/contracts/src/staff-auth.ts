@@ -110,6 +110,39 @@ export const inviteStaffResponseSchema = z.object({
 
 export type InviteStaffResponse = z.infer<typeof inviteStaffResponseSchema>;
 
+/**
+ * The public /join check: does this address have a staff invitation it can
+ * still claim? Answered before Supabase sends a one-time code, so only invited
+ * people get one. Yes/no only.
+ */
+export const joinCheckRequestSchema = z.object({ email: z.email().max(254) });
+export type JoinCheckRequest = z.infer<typeof joinCheckRequestSchema>;
+
+export const joinCheckResponseSchema = z.object({ invited: z.boolean() });
+export type JoinCheckResponse = z.infer<typeof joinCheckResponseSchema>;
+
+/** A staff invitation not yet accepted, as owners see it in Settings → Team. */
+export const pendingInvitationSchema = z.object({
+  membershipId: z.uuid(),
+  email: z.string().min(1).max(254),
+  roles: z.array(staffRoleNameSchema),
+  invitedAt: z.iso.datetime(),
+  expiresAt: z.iso.datetime(),
+});
+export type PendingInvitation = z.infer<typeof pendingInvitationSchema>;
+
+export const listInvitationsResponseSchema = z.object({
+  invitations: z.array(pendingInvitationSchema),
+  requestId: z.uuid(),
+});
+export type ListInvitationsResponse = z.infer<typeof listInvitationsResponseSchema>;
+
+export const resendInvitationResponseSchema = z.object({
+  membershipId: z.uuid(),
+  requestId: z.uuid(),
+});
+export type ResendInvitationResponse = z.infer<typeof resendInvitationResponseSchema>;
+
 export const revokeStaffResponseSchema = z.object({
   membershipId: z.uuid(),
   status: z.literal('revoked'),
@@ -117,3 +150,26 @@ export const revokeStaffResponseSchema = z.object({
 });
 
 export type RevokeStaffResponse = z.infer<typeof revokeStaffResponseSchema>;
+
+/**
+ * `PUT /staff/workspaces/{workspaceId}/memberships/{membershipId}/roles` — an
+ * owner replaces an active member's roles (Settings → Team, "Edit access").
+ * The whole set is sent; at least one role, no repeats.
+ */
+export const setMemberRolesRequestSchema = z
+  .object({
+    roles: z
+      .array(staffRoleNameSchema)
+      .min(1)
+      .max(staffRoleNames.length)
+      .refine((roles) => new Set(roles).size === roles.length, 'roles must not repeat'),
+  })
+  .strict();
+export type SetMemberRolesRequest = z.infer<typeof setMemberRolesRequestSchema>;
+
+export const setMemberRolesResponseSchema = z.object({
+  membershipId: z.uuid(),
+  roles: z.array(staffRoleNameSchema),
+  requestId: z.uuid(),
+});
+export type SetMemberRolesResponse = z.infer<typeof setMemberRolesResponseSchema>;

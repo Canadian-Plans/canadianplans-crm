@@ -32,10 +32,16 @@ export {
 
 // API-surface vocabularies
 export {
+  DEFAULT_DOCUMENT_TYPE_KEYS,
   MAX_DOCUMENT_BYTES,
   documentChecklistKeySchema,
   documentMediaTypeSchema,
   documentParentTypeSchema,
+  documentMediaTypesFor,
+  jobApplicationDocumentTypeSchema,
+  JOB_APPLICATION_DOCUMENT_MEDIA_TYPES,
+  LEAD_DOCUMENT_MEDIA_TYPES,
+  type JobApplicationDocumentType,
   type DocumentChecklistKey,
   type DocumentMediaType,
   type DocumentParentType,
@@ -72,6 +78,8 @@ export {
   inviteStaffResponseSchema,
   membershipStatusSchema,
   revokeStaffResponseSchema,
+  setMemberRolesRequestSchema,
+  setMemberRolesResponseSchema,
   staffAuthErrorCodeSchema,
   staffPermissionNameSchema,
   staffRoleNameSchema,
@@ -85,10 +93,22 @@ export {
   type InviteStaffRequest,
   type InviteStaffResponse,
   type RevokeStaffResponse,
+  type SetMemberRolesRequest,
+  type SetMemberRolesResponse,
   type StaffAuthErrorCode,
   type StaffWorkspace,
   type StaffWorkspaceAccessResponse,
   type StaffWorkspacesResponse,
+  joinCheckRequestSchema,
+  joinCheckResponseSchema,
+  listInvitationsResponseSchema,
+  pendingInvitationSchema,
+  resendInvitationResponseSchema,
+  type JoinCheckRequest,
+  type JoinCheckResponse,
+  type ListInvitationsResponse,
+  type PendingInvitation,
+  type ResendInvitationResponse,
 } from './staff-auth';
 
 export {
@@ -106,8 +126,11 @@ export {
 export {
   createServiceCredentialRequestSchema,
   createServiceCredentialResponseSchema,
+  credentialLeadTypesSchema,
   listServiceCredentialsResponseSchema,
   revokeServiceCredentialResponseSchema,
+  updateServiceCredentialRequestSchema,
+  updateServiceCredentialResponseSchema,
   serviceCredentialSummarySchema,
   websiteAuthErrorCodeSchema,
   websiteScopeSchema,
@@ -116,6 +139,8 @@ export {
   type ListServiceCredentialsResponse,
   type RevokeServiceCredentialResponse,
   type ServiceCredentialSummary,
+  type UpdateServiceCredentialRequest,
+  type UpdateServiceCredentialResponse,
   type WebsiteAuthErrorCode,
 } from './website-auth';
 
@@ -163,6 +188,7 @@ export {
 
 export {
   SIM_ORDER_DELIVERIES,
+  SIM_ORDER_PASSPORT_ONLY_PERMIT_TYPES,
   SIM_ORDER_PERMIT_TYPES,
   SIM_ORDER_REF_PREFIX,
   allowedStageMoves,
@@ -178,6 +204,7 @@ export {
   leadTypeLabel,
   mobilityLeadPayloadSchema,
   parseSimOrderRef,
+  requiredDocumentsFor,
   simOrderLeadPayloadSchema,
   simOrderRef,
   stageGates,
@@ -250,6 +277,10 @@ export {
   type ListWorkspaceLeadsQueryInput,
   type ListWorkspaceLeadsResponse,
   type ParsedLeadSort,
+  searchLeadBoardRequestSchema,
+  searchWorkspaceLeadsRequestSchema,
+  type SearchLeadBoardRequest,
+  type SearchWorkspaceLeadsRequest,
 } from './workspace-leads';
 
 export {
@@ -283,8 +314,12 @@ export {
   createPlainTaskRequestSchema,
   emailSkippedSchema,
   getWorkspaceLeadResponseSchema,
+  DRAFT_SAVE_VALUE_MAX,
+  draftSaveValueSchema,
+  type DraftSaveValue,
   leadActivitySchema,
   leadContactEditSchema,
+  leadContactExpectedSchema,
   leadDetailSchema,
   leadTaskResponseSchema,
   leadTaskSchema,
@@ -322,6 +357,7 @@ export {
   type LeadActivity,
   type LeadActivityKind,
   type LeadContactEdit,
+  type LeadContactExpected,
   type LeadDetail,
   type LeadTask,
   type LeadTaskResponse,
@@ -343,6 +379,9 @@ export {
 
 export {
   ALWAYS_SENT_TEMPLATES,
+  APPLICATION_EMAIL_TEMPLATES,
+  type ApplicationEmailTemplate,
+  NON_LEAD_TEMPLATES,
   CUSTOMER_EMAIL_JOB_TYPE,
   CUSTOMER_EMAIL_TEMPLATES,
   CUSTOMER_EMAIL_TEMPLATE_LABELS,
@@ -379,8 +418,13 @@ export {
   siteTemplateKeySchema,
   type EmailTemplateKey,
   type SiteTemplateKey,
+  EMAIL_MESSAGE_STATUSES,
   emailBodySchema,
+  emailDeliveryResponseSchema,
+  emailDeliveryRowSchema,
+  emailDeliverySummarySchema,
   emailFillIns,
+  emailMessageStatusSchema,
   emailSettingsResponseSchema,
   emailSettingsSchema,
   emailSubjectSchema,
@@ -400,8 +444,12 @@ export {
   updateEmailTemplateRequestSchema,
   type CustomerEmailJobPayload,
   type CustomerEmailTemplate,
+  type EmailDeliveryResponse,
+  type EmailDeliveryRow,
+  type EmailDeliverySummary,
   type EmailFillIn,
   type EmailFillInKey,
+  type EmailMessageStatus,
   type EmailSettings,
   type EmailSettingsResponse,
   type EmailTemplate,
@@ -414,6 +462,11 @@ export {
   type UpdateEmailSettingsRequest,
   type UpdateEmailSettingsRequestInput,
   type UpdateEmailTemplateRequest,
+  STAFF_INVITATION_JOB_TYPE,
+  staffInvitationJobPayloadSchema,
+  staffInvitationScrubbedPayloadSchema,
+  type StaffInvitationJobPayload,
+  type StaffInvitationScrubbedPayload,
 } from './customer-email';
 
 export * from './automation-keys';
@@ -710,6 +763,10 @@ export {
   trackingCodeResponseSchema,
   trackingDocumentStateSchema,
   trackingGrantSchema,
+  trackingOrderLinkRequestSchema,
+  trackingOrderLinkResponseSchema,
+  trackingOrderVerifyRequestSchema,
+  trackingOrderVerifyResponseSchema,
   trackingOrderSchema,
   trackingOrdersResponseSchema,
   trackingPendingChangeSchema,
@@ -792,6 +849,9 @@ export {
   aiAssistantHistoryText,
   aiPeriodSchema,
   aiSourceSchema,
+  aiBlockSchema,
+  AI_BLOCKS_PER_ANSWER,
+  type AiBlock,
   aiStreamErrorCodeSchema,
   aiStreamPartSchema,
   aiWirePartSchema,
@@ -860,3 +920,4 @@ export * from './ai-automations';
 export * from './analytics';
 
 export * from './website-contact';
+export * from './hiring';

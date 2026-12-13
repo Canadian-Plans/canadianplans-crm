@@ -1,4 +1,5 @@
 import {
+  BriefcaseBusinessIcon,
   ChartNoAxesColumnIcon,
   LayoutDashboardIcon,
   ListTodoIcon,
@@ -8,6 +9,7 @@ import {
   ZapIcon,
   type LucideIcon,
 } from 'lucide-react';
+import type { StaffRoleName } from '@canadian-plans/types';
 
 import { ASK_AI_NAV_ITEM } from './ai/chat-nav';
 
@@ -30,6 +32,7 @@ export const NAV_ITEMS = [
   { section: 'leads', label: 'Leads', icon: UsersIcon },
   { section: 'tasks', label: 'My tasks', icon: ListTodoIcon },
   { section: 'mail', label: 'Mail', icon: MailIcon },
+  { section: 'hiring', label: 'Hiring', icon: BriefcaseBusinessIcon },
   { section: 'analytics', label: 'Analytics', icon: ChartNoAxesColumnIcon },
   { section: 'automations', label: 'Automations', icon: ZapIcon },
   { section: 'settings', label: 'Settings', icon: SettingsIcon },
@@ -45,18 +48,97 @@ export interface NavGroup<Item> {
 /** The sections of each main-sidebar group, in order ('chat' is Ask AI). */
 const MAIN_LAYOUT: readonly { id: string; label?: string; sections: readonly string[] }[] = [
   { id: 'home', sections: ['dashboard', 'chat'] },
-  { id: 'work', label: 'Work', sections: ['leads', 'tasks', 'mail'] },
+  { id: 'work', label: 'Work', sections: ['leads', 'tasks', 'mail', 'hiring'] },
   { id: 'insights', label: 'Insights', sections: ['analytics'] },
   { id: 'setup', label: 'Setup', sections: ['automations', 'settings'] },
 ];
 
 /**
- * The main sidebar's groups. Ask AI keeps its rule (`askAi`: shown only when
- * the backend stores conversations); a group with nothing to show is dropped,
- * so no heading is left over an empty list.
+ * The sites that hire through the CRM. Hiring lives on the Canadian Plans site only;
+ * the product sites (CanadaWide, Get Canada Sim) do not show it.
  */
-export function mainNavGroups(askAi: boolean): readonly NavGroup<NavEntry>[] {
-  const entries: readonly NavEntry[] = askAi ? [...NAV_ITEMS, ASK_AI_NAV_ITEM] : NAV_ITEMS;
+export const HIRING_WORKSPACE_SLUGS: readonly string[] = ['canadian-plans'];
+
+/** The roles that work Hiring (the backend's `hiring.manage`). */
+const HIRING_ROLES: readonly StaffRoleName[] = ['owner', 'hiring'];
+
+/** Whether a member with `roles` works Hiring: an owner or the Hiring role. */
+export function holdsHiringRole(roles: readonly StaffRoleName[] | undefined): boolean {
+  return roles?.some((role) => HIRING_ROLES.includes(role)) ?? false;
+}
+
+/** Whether the Hiring page belongs in `slug`'s menu for a member who works Hiring. */
+export function showsHiring(slug: string | undefined, canHire: boolean): boolean {
+  return canHire && slug !== undefined && HIRING_WORKSPACE_SLUGS.includes(slug);
+}
+
+/**
+ * Whether a member with `roles` works the CRM's sales side (leads, tasks, mail,
+ * analytics, automations, Ask AI): any role but Hiring. A member who holds only
+ * the Hiring role sees Hiring and their own settings, nothing else.
+ */
+export function worksSales(roles: readonly StaffRoleName[] | undefined): boolean {
+  return roles?.some((role) => role !== 'hiring') ?? false;
+}
+
+/** The pages each part of the menu needs, beyond being a member of the site. */
+const SALES_SECTIONS: readonly string[] = [
+  'dashboard',
+  'chat',
+  'leads',
+  'tasks',
+  'mail',
+  'analytics',
+  'automations',
+];
+
+/** What a member may open on a site, worked out once from their roles and the site. */
+export interface NavAccess {
+  /** Ask AI is switched on (the backend stores conversations). */
+  readonly askAi: boolean;
+  /** The Hiring page belongs in this site's menu for this member. */
+  readonly hiring: boolean;
+  /** The sales pages (leads, tasks, mail, analytics, automations, Ask AI). */
+  readonly sales: boolean;
+}
+
+/** The menu access of a member with `roles` on the site `slug`. */
+export function navAccess(
+  slug: string | undefined,
+  roles: readonly StaffRoleName[] | undefined,
+  askAi: boolean,
+): NavAccess {
+  return {
+    askAi,
+    hiring: showsHiring(slug, holdsHiringRole(roles)),
+    sales: worksSales(roles),
+  };
+}
+
+/** Whether `section` is a page this member may open. Unknown sections are left to their page. */
+export function sectionAllowed(section: string, access: NavAccess): boolean {
+  if (section === 'hiring') return access.hiring;
+  if (section === 'chat') return access.sales && access.askAi;
+  if (SALES_SECTIONS.includes(section)) return access.sales;
+  return true;
+}
+
+/** The first page a member lands on: the dashboard, or Hiring for a Hiring-only member. */
+export function homeSection(access: Pick<NavAccess, 'hiring' | 'sales'>): string {
+  if (access.sales) return 'dashboard';
+  if (access.hiring) return 'hiring';
+  return 'settings';
+}
+
+/**
+ * The main sidebar's groups: only the pages this member may open (Ask AI only
+ * when the backend stores conversations). A group with nothing to show is
+ * dropped, so no heading is left over an empty list.
+ */
+export function mainNavGroups(access: NavAccess): readonly NavGroup<NavEntry>[] {
+  const entries: readonly NavEntry[] = [...NAV_ITEMS, ASK_AI_NAV_ITEM].filter((entry) =>
+    sectionAllowed(entry.section, access),
+  );
   return MAIN_LAYOUT.map(({ id, label, sections }) => ({
     id,
     label,
@@ -65,6 +147,6 @@ export function mainNavGroups(askAi: boolean): readonly NavGroup<NavEntry>[] {
 }
 
 /** The pages in menu order: what Ctrl/Cmd K lists. */
-export function mainNavEntries(askAi: boolean): readonly NavEntry[] {
-  return mainNavGroups(askAi).flatMap((group) => group.items);
+export function mainNavEntries(access: NavAccess): readonly NavEntry[] {
+  return mainNavGroups(access).flatMap((group) => group.items);
 }

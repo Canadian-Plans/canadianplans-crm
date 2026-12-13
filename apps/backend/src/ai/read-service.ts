@@ -14,12 +14,8 @@ import {
 import { sql, type SQL } from 'drizzle-orm';
 import { z } from 'zod';
 
-import {
-  selectLeadPage,
-  selectLeadSummary,
-  selectLeadWithWork,
-  type LeadWithWork,
-} from '../leads/staff-queries.js';
+import { selectLeadPage, selectLeadSummary } from '../leads/staff-queries.js';
+import { selectLeadWithWork, type LeadWithWork } from '../leads/lead-work-queries.js';
 import { loadPropertyCatalog } from '../properties/catalog.js';
 import type { Scope } from '../tenant-scope.js';
 import {
@@ -69,6 +65,9 @@ export interface FindLeadsQuery {
   readonly unopenedOnly?: boolean;
   /** Only leads with an open task due on or before this calendar day. */
   readonly dueBy?: string;
+  /** Only leads received on or after / on or before these calendar days (UTC). */
+  readonly createdFrom?: string;
+  readonly createdTo?: string;
   /** Property filters, already checked against the site's catalogue by the caller. */
   readonly where?: readonly LeadPropertyFilter[];
   /** The catalogue `where` was checked against; read again when absent. */
@@ -385,6 +384,8 @@ export class DatabaseAiReadService implements AiReadService {
           ...(query.assignee === undefined ? {} : { assignee: query.assignee }),
           ...(query.search === undefined ? {} : { search: query.search }),
           ...(query.dueBy === undefined ? {} : { dueBy: query.dueBy }),
+          ...(query.createdFrom === undefined ? {} : { createdFrom: query.createdFrom }),
+          ...(query.createdTo === undefined ? {} : { createdTo: query.createdTo }),
           ...(query.unopenedOnly === true ? { unopenedOnly: true } : {}),
           ...(query.where === undefined || query.where.length === 0 ? {} : { where: query.where }),
           catalog,

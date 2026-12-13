@@ -15,6 +15,7 @@ import {
   isOrderLeadType,
   isSiteTemplateKey,
   leadFormSchema,
+  requiredDocumentsFor,
   leadStageLabel,
   stageGates,
   updateWorkspaceLeadRequestSchema,
@@ -37,12 +38,8 @@ import { findMissingDocuments } from '../leads/documents-check.js';
 import { toLeadOrder } from '../leads/order.js';
 import { planStageMove, todayInToronto } from '../leads/stage-move.js';
 import { isClosingStage } from '../leads/types.js';
-import {
-  applyLeadUpdate,
-  lockLead,
-  type LockedLead,
-  type UpdateLeadWorkOutcome,
-} from '../leads/work-store.js';
+import { applyLeadUpdate, lockLead, type LockedLead } from '../leads/work-writes.js';
+import { type UpdateLeadWorkOutcome } from '../leads/work-types.js';
 import type { Scope, WriteScope } from '../tenant-scope.js';
 import { sideEffectsDigest } from './card-safeguards.js';
 import type { ArchiveLead } from './actions.js';
@@ -609,7 +606,11 @@ export class DatabaseAiCardStore implements AiCardStore {
           const missing = await findMissingDocuments(tx, {
             workspaceId: input.workspaceId,
             leadId: input.leadId,
-            required: current.plan?.requiredDocuments ?? [],
+            required: requiredDocumentsFor(
+              lead.leadType,
+              { ...formPayload(lead.payload), ...changes.form },
+              current.plan?.requiredDocuments ?? [],
+            ),
           });
           // Never an override: the documents are approved on the lead page first.
           if (missing.length > 0) return { status: 'documents', missing };

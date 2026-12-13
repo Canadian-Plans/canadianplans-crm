@@ -68,6 +68,8 @@ export const domainErrorCodeSchema = z.enum([
   'quote_withdrawn',
   'quote_consumed',
   'order_not_found',
+  'order_link_invalid',
+  'verification_required',
   'job_not_found',
   'job_not_retryable',
   'job_not_uncertain',
@@ -174,6 +176,29 @@ export const domainErrorCodeSchema = z.enum([
   // `storage` (migration 0040 not applied) or `catalogue` (the Gateway's model
   // list could not be read). Never answered by the chat.
   'ai_models_unavailable',
+  // A website key asked to create or save a lead of a type it is not
+  // permitted (403, issue #84): no lead is created and none is changed.
+  'lead_type_not_permitted',
+  // A website key's lead types asked of a database without migration 0045
+  // (503): the backend is deployed before the owner applies it.
+  'credential_lead_types_unavailable',
+  // Hiring (`hiring.ts`): a job post or application that is not on the site
+  // (404); a slug another job uses, or that a job once opened keeps (409); a
+  // site at `JOB_POSTING_LIMIT` (409); an application for a job that is not
+  // open (409); a submit missing a required file, `details.missing` naming
+  // it (409); an application grant past its two hours (401); and a database
+  // without the hiring migration (503).
+  'job_posting_not_found',
+  'job_posting_slug_taken',
+  'job_posting_slug_locked',
+  'job_posting_limit',
+  'job_not_open',
+  'application_not_found',
+  'application_incomplete',
+  'application_expired',
+  'application_submitted',
+  'screening_question_changed',
+  'hiring_unavailable',
 ]);
 export type DomainErrorCode = z.infer<typeof domainErrorCodeSchema>;
 

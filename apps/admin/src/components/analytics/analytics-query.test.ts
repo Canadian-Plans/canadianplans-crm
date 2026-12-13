@@ -77,6 +77,12 @@ describe('dashboard URL state', () => {
     expect(parse('from=2026-09-01&to=2026-09-02').period).toBe('custom');
   });
 
+  it('does not throw on a month or day that is not a real date', () => {
+    expect(parse('period=custom&from=2026-13-01&to=2026-12-01')).toEqual(parse(''));
+    expect(parse('period=custom&from=2026-01-01&to=2026-00-10')).toEqual(parse(''));
+    expect(parse('period=custom&from=2026-01-00&to=2026-02-10')).toEqual(parse(''));
+  });
+
   it('builds the backend query, delivery only for SIM orders', () => {
     const state = parse('type=internet&delivery=esim&payment=pending');
     expect(analyticsQueryOf(state, 'internet')).toEqual({
@@ -98,5 +104,27 @@ describe('dashboard URL state', () => {
     expect(leadsHref('gcs', { stage: 'pending', assignee: 'none' })).toBe(
       '/w/gcs/leads?assignee=none',
     );
+  });
+});
+
+describe('field filters', () => {
+  it('keeps field filters in the URL and sends them to the backend as JSON', () => {
+    const where = [{ key: 'city', op: 'contains' as const, value: 'Saskatoon' }];
+    const state = parseDashboardState(
+      new URLSearchParams(`where=${JSON.stringify(where)}`),
+      '2026-12-10',
+    );
+    expect(state.where).toEqual(where);
+    expect(dashboardSearch(state)).toContain(`where=${encodeURIComponent(JSON.stringify(where))}`);
+    expect(analyticsQueryOf(state, 'internet').where).toBe(JSON.stringify(where));
+  });
+
+  it('drops a where that is not a valid filter list', () => {
+    expect(
+      parseDashboardState(new URLSearchParams('where=nope'), '2026-12-10').where,
+    ).toBeUndefined();
+    expect(
+      parseDashboardState(new URLSearchParams('where=[{"key":"city"}]'), '2026-12-10').where,
+    ).toBeUndefined();
   });
 });

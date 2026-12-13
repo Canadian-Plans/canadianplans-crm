@@ -35,6 +35,7 @@ import {
 import {
   createEmailTemplateRequestSchema,
   siteEmailTemplateResponseSchema,
+  emailDeliveryResponseSchema,
   emailSettingsResponseSchema,
   listEmailTemplatesQuerySchema,
   listSiteEmailTemplatesResponseSchema,
@@ -57,6 +58,8 @@ import {
   createServiceCredentialResponseSchema,
   listServiceCredentialsResponseSchema,
   revokeServiceCredentialResponseSchema,
+  updateServiceCredentialRequestSchema,
+  updateServiceCredentialResponseSchema,
 } from './website-auth';
 import { createExportRequestSchema, createExportResponseSchema } from './exports';
 import { LEAD_EXPORT_CONTENT_TYPE, exportLeadsRequestSchema } from './lead-export';
@@ -101,6 +104,10 @@ import {
   trackedChangeResponseSchema,
   trackingCodeRequestSchema,
   trackingCodeResponseSchema,
+  trackingOrderLinkRequestSchema,
+  trackingOrderLinkResponseSchema,
+  trackingOrderVerifyRequestSchema,
+  trackingOrderVerifyResponseSchema,
   trackingOrdersResponseSchema,
   trackingUploadIntentRequestSchema,
   trackingVerifyRequestSchema,
@@ -140,7 +147,13 @@ import {
 import {
   inviteStaffRequestSchema,
   inviteStaffResponseSchema,
+  joinCheckRequestSchema,
+  joinCheckResponseSchema,
+  listInvitationsResponseSchema,
+  resendInvitationResponseSchema,
   revokeStaffResponseSchema,
+  setMemberRolesRequestSchema,
+  setMemberRolesResponseSchema,
   staffWorkspaceAccessResponseSchema,
   staffWorkspacesResponseSchema,
 } from './staff-auth';
@@ -150,6 +163,27 @@ import {
   finalizeUploadRequestSchema,
   finalizeUploadResponseSchema,
 } from './uploads';
+import {
+  APPLICATION_GRANT_HEADER,
+  addJobApplicationNoteRequestSchema,
+  applicationUploadIntentRequestSchema,
+  createApplicationRequestSchema,
+  createApplicationResponseSchema,
+  createJobPostingRequestSchema,
+  jobApplicationFileLinkQuerySchema,
+  jobApplicationFileLinkResponseSchema,
+  jobApplicationResponseSchema,
+  jobPostingResponseSchema,
+  eraseJobApplicationResponseSchema,
+  listJobApplicationsQuerySchema,
+  listJobApplicationsResponseSchema,
+  listJobPostingsResponseSchema,
+  listWebsiteJobsResponseSchema,
+  submitApplicationResponseSchema,
+  updateJobApplicationStageRequestSchema,
+  updateJobPostingRequestSchema,
+  websiteJobResponseSchema,
+} from './hiring';
 import { sourceReportQuerySchema, sourceReportResponseSchema } from './reports';
 import {
   reviseAiCardRequestSchema,
@@ -191,6 +225,8 @@ import {
   leadStatsResponseSchema,
   listWorkspaceLeadsQuerySchema,
   listWorkspaceLeadsResponseSchema,
+  searchLeadBoardRequestSchema,
+  searchWorkspaceLeadsRequestSchema,
 } from './workspace-leads';
 
 /**
@@ -265,7 +301,13 @@ const DRAFT_GRANT: EndpointHeader = {
 const CUSTOMER_GRANT: EndpointHeader = {
   name: TRACKING_GRANT_HEADER,
   required: true,
-  description: 'The 30-minute grant from verifyTrackingCode, bound to this site and email.',
+  description: 'A 30-minute grant for a verified email or a single order on this site.',
+};
+
+const APPLICATION_GRANT: EndpointHeader = {
+  name: APPLICATION_GRANT_HEADER,
+  required: true,
+  description: 'The two-hour grant `createWebsiteApplication` answered, for this application only.',
 };
 
 const IDEMPOTENCY_KEY: EndpointHeader = {
@@ -294,6 +336,17 @@ export const endpoints: readonly EndpointDef[] = [
     auth: 'public',
     successStatus: 200,
     response: readyResponseSchema,
+  },
+  {
+    operationId: 'checkStaffJoin',
+    method: 'POST',
+    path: '/api/v1/join/check',
+    summary:
+      'Whether an address has a staff invitation it can still claim (the /join page asks before a one-time code is sent). Rate limited per IP.',
+    auth: 'public',
+    successStatus: 200,
+    request: joinCheckRequestSchema,
+    response: joinCheckResponseSchema,
   },
 
   // Staff — bootstrap and workspace access
@@ -336,6 +389,24 @@ export const endpoints: readonly EndpointDef[] = [
     response: inviteStaffResponseSchema,
   },
   {
+    operationId: 'listStaffInvitations',
+    method: 'GET',
+    path: '/api/v1/staff/workspaces/{workspaceId}/invitations',
+    summary: 'Staff invitations not yet accepted and not expired (Owner).',
+    auth: 'staff',
+    successStatus: 200,
+    response: listInvitationsResponseSchema,
+  },
+  {
+    operationId: 'resendStaffInvitation',
+    method: 'POST',
+    path: '/api/v1/staff/workspaces/{workspaceId}/invitations/{membershipId}/resend',
+    summary: 'Email a pending invitation again; its 14 days are not reset (Owner).',
+    auth: 'staff',
+    successStatus: 202,
+    response: resendInvitationResponseSchema,
+  },
+  {
     operationId: 'revokeStaff',
     method: 'DELETE',
     path: '/api/v1/staff/workspaces/{workspaceId}/memberships/{membershipId}',
@@ -343,6 +414,16 @@ export const endpoints: readonly EndpointDef[] = [
     auth: 'staff',
     successStatus: 200,
     response: revokeStaffResponseSchema,
+  },
+  {
+    operationId: 'setMemberRoles',
+    method: 'PUT',
+    path: '/api/v1/staff/workspaces/{workspaceId}/memberships/{membershipId}/roles',
+    summary: "Replace an active member's roles; not your own, and a site keeps an owner (Owner).",
+    auth: 'staff',
+    successStatus: 200,
+    request: setMemberRolesRequestSchema,
+    response: setMemberRolesResponseSchema,
   },
   {
     operationId: 'listWorkspaceMembers',
@@ -373,6 +454,17 @@ export const endpoints: readonly EndpointDef[] = [
     response: createServiceCredentialResponseSchema,
   },
   {
+    operationId: 'updateServiceCredential',
+    method: 'PATCH',
+    path: '/api/v1/staff/workspaces/{workspaceId}/service-credentials/{credentialId}',
+    summary:
+      'Set the lead types a website service credential may send; a revoked credential is refused (Owner).',
+    auth: 'staff',
+    successStatus: 200,
+    request: updateServiceCredentialRequestSchema,
+    response: updateServiceCredentialResponseSchema,
+  },
+  {
     operationId: 'revokeServiceCredential',
     method: 'DELETE',
     path: '/api/v1/staff/workspaces/{workspaceId}/service-credentials/{credentialId}',
@@ -388,10 +480,21 @@ export const endpoints: readonly EndpointDef[] = [
     method: 'GET',
     path: '/api/v1/staff/workspaces/{workspaceId}/leads',
     summary:
-      'List leads with filters (type, stage, assignee, search, archive, follow-ups due) and attribution.',
+      'List leads with filters (type, stage, assignee, archive, follow-ups due) and attribution. A free-text search is `POST …/leads/search`; `q` here is refused.',
     auth: 'staff',
     successStatus: 200,
     query: listWorkspaceLeadsQuerySchema,
+    response: listWorkspaceLeadsResponseSchema,
+  },
+  {
+    operationId: 'searchWorkspaceLeads',
+    method: 'POST',
+    path: '/api/v1/staff/workspaces/{workspaceId}/leads/search',
+    summary:
+      "The leads list, searched: the free-text search (name, email, phone, reference) with the list filters in the body, so customer text is never in a URL. Reads only; the list's authorization and response.",
+    auth: 'staff',
+    successStatus: 200,
+    request: searchWorkspaceLeadsRequestSchema,
     response: listWorkspaceLeadsResponseSchema,
   },
   {
@@ -461,6 +564,17 @@ export const endpoints: readonly EndpointDef[] = [
     auth: 'staff',
     successStatus: 200,
     query: leadBoardQuerySchema,
+    response: leadBoardResponseSchema,
+  },
+  {
+    operationId: 'searchWorkspaceLeadBoard',
+    method: 'POST',
+    path: '/api/v1/staff/workspaces/{workspaceId}/leads/board/search',
+    summary:
+      "The board, searched: the free-text search and the board's filters in the body. Reads only; the board's authorization and response.",
+    auth: 'staff',
+    successStatus: 200,
+    request: searchLeadBoardRequestSchema,
     response: leadBoardResponseSchema,
   },
   {
@@ -694,6 +808,18 @@ export const endpoints: readonly EndpointDef[] = [
     response: propertyLayoutResponseSchema,
   },
   {
+    operationId: 'savePlanPropertyLayout',
+    method: 'PATCH',
+    path: '/api/v1/staff/workspaces/{workspaceId}/properties/layouts',
+    summary:
+      'Save the plan record layout: the same as `savePropertyLayout` with `object=plan`, with no lead type in the path (property management).',
+    auth: 'staff',
+    successStatus: 200,
+    query: propertyObjectQuerySchema,
+    request: savePropertyLayoutRequestSchema,
+    response: propertyLayoutResponseSchema,
+  },
+  {
     operationId: 'listSavedViews',
     method: 'GET',
     path: '/api/v1/staff/workspaces/{workspaceId}/views',
@@ -765,6 +891,105 @@ export const endpoints: readonly EndpointDef[] = [
     response: planResponseSchema,
   },
 
+  // Staff — hiring (owner only: `hiring.manage`)
+  {
+    operationId: 'listJobPostings',
+    method: 'GET',
+    path: '/api/v1/staff/workspaces/{workspaceId}/hiring/jobs',
+    summary: "List the site's job posts, every status, with their application counts.",
+    auth: 'staff',
+    successStatus: 200,
+    response: listJobPostingsResponseSchema,
+  },
+  {
+    operationId: 'createJobPosting',
+    method: 'POST',
+    path: '/api/v1/staff/workspaces/{workspaceId}/hiring/jobs',
+    summary: 'Write a new job post; it starts as a draft.',
+    auth: 'staff',
+    successStatus: 201,
+    request: createJobPostingRequestSchema,
+    response: jobPostingResponseSchema,
+  },
+  {
+    operationId: 'getJobPosting',
+    method: 'GET',
+    path: '/api/v1/staff/workspaces/{workspaceId}/hiring/jobs/{jobId}',
+    summary: 'Read one job post.',
+    auth: 'staff',
+    successStatus: 200,
+    response: jobPostingResponseSchema,
+  },
+  {
+    operationId: 'updateJobPosting',
+    method: 'PATCH',
+    path: '/api/v1/staff/workspaces/{workspaceId}/hiring/jobs/{jobId}',
+    summary: 'Change a job post, open or close it, or move it in the list.',
+    auth: 'staff',
+    successStatus: 200,
+    request: updateJobPostingRequestSchema,
+    response: jobPostingResponseSchema,
+  },
+  {
+    operationId: 'listJobApplications',
+    method: 'GET',
+    path: '/api/v1/staff/workspaces/{workspaceId}/hiring/applications',
+    summary: 'List submitted job applications, newest first, by job, stage or flag.',
+    auth: 'staff',
+    successStatus: 200,
+    query: listJobApplicationsQuerySchema,
+    response: listJobApplicationsResponseSchema,
+  },
+  {
+    operationId: 'getJobApplication',
+    method: 'GET',
+    path: '/api/v1/staff/workspaces/{workspaceId}/hiring/applications/{applicationId}',
+    summary: 'Read one application: answers, files, notes and the same email’s other applications.',
+    auth: 'staff',
+    successStatus: 200,
+    response: jobApplicationResponseSchema,
+  },
+  {
+    operationId: 'updateJobApplicationStage',
+    method: 'PATCH',
+    path: '/api/v1/staff/workspaces/{workspaceId}/hiring/applications/{applicationId}',
+    summary: 'Move an application to another stage.',
+    auth: 'staff',
+    successStatus: 200,
+    request: updateJobApplicationStageRequestSchema,
+    response: jobApplicationResponseSchema,
+  },
+  {
+    operationId: 'addJobApplicationNote',
+    method: 'POST',
+    path: '/api/v1/staff/workspaces/{workspaceId}/hiring/applications/{applicationId}/notes',
+    summary: 'Add a note to an application.',
+    auth: 'staff',
+    successStatus: 201,
+    request: addJobApplicationNoteRequestSchema,
+    response: jobApplicationResponseSchema,
+  },
+  {
+    operationId: 'eraseJobApplication',
+    method: 'DELETE',
+    path: '/api/v1/staff/workspaces/{workspaceId}/hiring/applications/{applicationId}',
+    summary:
+      'Erase an application on the applicant’s request: answers, notes, CV, voice note and unsent email.',
+    auth: 'staff',
+    successStatus: 200,
+    response: eraseJobApplicationResponseSchema,
+  },
+  {
+    operationId: 'createJobApplicationFileLink',
+    method: 'POST',
+    path: '/api/v1/staff/workspaces/{workspaceId}/hiring/applications/{applicationId}/files/{fileId}/link',
+    summary: 'A two-minute link to an application’s CV or voice note, to open or download.',
+    auth: 'staff',
+    successStatus: 200,
+    query: jobApplicationFileLinkQuerySchema,
+    response: jobApplicationFileLinkResponseSchema,
+  },
+
   // Staff — customer email and automations
   {
     operationId: 'getEmailSettings',
@@ -785,6 +1010,16 @@ export const endpoints: readonly EndpointDef[] = [
     successStatus: 200,
     request: updateEmailSettingsRequestSchema,
     response: emailSettingsResponseSchema,
+  },
+  {
+    operationId: 'getEmailDelivery',
+    method: 'GET',
+    path: '/api/v1/email/staff/workspaces/{workspaceId}/delivery',
+    summary:
+      "The site's newest 200 customer mails with how each went, and the delivery counters (queued, sent, delivered, failed, uncertain), for roles that may see mail delivery.",
+    auth: 'staff',
+    successStatus: 200,
+    response: emailDeliveryResponseSchema,
   },
   {
     operationId: 'listEmailTemplates',
@@ -1326,6 +1561,78 @@ export const endpoints: readonly EndpointDef[] = [
     response: listWebsitePlansResponseSchema,
   },
 
+  // Website — careers (leads:write; files uploads:customer)
+  {
+    operationId: 'listWebsiteJobs',
+    method: 'GET',
+    path: '/api/v1/website/jobs',
+    summary: "List the site's open jobs for its careers page, in the order staff set.",
+    auth: 'website',
+    successStatus: 200,
+    response: listWebsiteJobsResponseSchema,
+  },
+  {
+    operationId: 'getWebsiteJob',
+    method: 'GET',
+    path: '/api/v1/website/jobs/{slug}',
+    summary: 'One job by its address: open with everything, closed with its title; a draft is 404.',
+    auth: 'website',
+    successStatus: 200,
+    response: websiteJobResponseSchema,
+  },
+  {
+    operationId: 'createWebsiteApplication',
+    method: 'POST',
+    path: '/api/v1/website/applications',
+    summary:
+      'Start a job application (an open job, or null for a general one); answers a two-hour grant.',
+    auth: 'website',
+    successStatus: 201,
+    request: createApplicationRequestSchema,
+    response: createApplicationResponseSchema,
+    headers: [
+      {
+        name: IDEMPOTENCY_KEY_HEADER,
+        required: false,
+        description:
+          'Optional UUID per form attempt. Retrying with the same site credential, key and answers returns the original application and grant until expiry.',
+      },
+    ],
+  },
+  {
+    operationId: 'createWebsiteApplicationUpload',
+    method: 'POST',
+    path: '/api/v1/website/applications/{applicationId}/uploads/intents',
+    summary: 'Authorise a direct-to-storage upload of the application’s CV or voice note.',
+    auth: 'website',
+    successStatus: 201,
+    request: applicationUploadIntentRequestSchema,
+    response: createUploadIntentResponseSchema,
+    headers: [APPLICATION_GRANT],
+  },
+  {
+    operationId: 'finalizeWebsiteApplicationUpload',
+    method: 'POST',
+    path: '/api/v1/website/applications/{applicationId}/uploads/{uploadId}/finalize',
+    summary: 'Verify the uploaded CV or voice note by signature and checksum and attach it.',
+    auth: 'website',
+    successStatus: 200,
+    request: finalizeUploadRequestSchema,
+    response: finalizeUploadResponseSchema,
+    headers: [APPLICATION_GRANT],
+  },
+  {
+    operationId: 'submitWebsiteApplication',
+    method: 'POST',
+    path: '/api/v1/website/applications/{applicationId}/submit',
+    summary:
+      'Submit the application once its files are in; a repeat answers the same with `replayed`.',
+    auth: 'website',
+    successStatus: 200,
+    response: submitApplicationResponseSchema,
+    headers: [APPLICATION_GRANT],
+  },
+
   // Website — customer documents
   {
     operationId: 'createWebsiteLeadIdentityUpload',
@@ -1405,10 +1712,48 @@ export const endpoints: readonly EndpointDef[] = [
     response: trackingVerifyResponseSchema,
   },
   {
+    operationId: 'redeemOrderLink',
+    method: 'POST',
+    path: '/api/v1/website/tracking/order-links/redeem',
+    summary: 'Redeem a confirmation link for a 30-minute grant for one order.',
+    auth: 'website',
+    successStatus: 200,
+    request: trackingOrderLinkRequestSchema,
+    response: trackingOrderLinkResponseSchema,
+    headers: [
+      {
+        ...CUSTOMER_GRANT,
+        required: false,
+        description: 'An existing full grant, kept if it already covers this order.',
+      },
+    ],
+  },
+  {
+    operationId: 'requestTrackedOrderCode',
+    method: 'POST',
+    path: '/api/v1/website/tracking/orders/{reference}/code',
+    summary: 'Send a verification code to the contact of the order covered by a link grant.',
+    auth: 'customer',
+    successStatus: 200,
+    response: trackingCodeResponseSchema,
+    headers: [CUSTOMER_GRANT],
+  },
+  {
+    operationId: 'verifyTrackedOrderCode',
+    method: 'POST',
+    path: '/api/v1/website/tracking/orders/{reference}/verify',
+    summary: 'Verify an order contact’s code and return a full tracking grant.',
+    auth: 'customer',
+    successStatus: 200,
+    request: trackingOrderVerifyRequestSchema,
+    response: trackingOrderVerifyResponseSchema,
+    headers: [CUSTOMER_GRANT],
+  },
+  {
     operationId: 'listTrackedOrders',
     method: 'GET',
     path: '/api/v1/website/tracking/orders',
-    summary: "List the verified email's submitted orders on this site, newest first.",
+    summary: 'List the submitted orders covered by the tracking grant, newest first.',
     auth: 'customer',
     successStatus: 200,
     response: trackingOrdersResponseSchema,

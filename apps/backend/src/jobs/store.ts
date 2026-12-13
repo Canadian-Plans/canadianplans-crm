@@ -6,7 +6,11 @@ import {
   type DatabaseClient,
   type TenantTransaction,
 } from '@canadian-plans/db';
-import { CUSTOMER_EMAIL_JOB_TYPE, TRACKING_CODE_JOB_TYPE } from '@canadian-plans/contracts';
+import {
+  CUSTOMER_EMAIL_JOB_TYPE,
+  STAFF_INVITATION_JOB_TYPE,
+  TRACKING_CODE_JOB_TYPE,
+} from '@canadian-plans/contracts';
 import type { ClaimedJob, JobOutcome, OutboxStore } from '@canadian-plans/jobs';
 import { and, desc, eq, inArray, sql, type SQL } from 'drizzle-orm';
 
@@ -82,10 +86,14 @@ function adminJobStatus(value: string): AdminJob['status'] {
  */
 function endedPayload(completed = false): SQL {
   if (!completed) {
-    return sql`case when ${outboxJobs.jobType} = ${TRACKING_CODE_JOB_TYPE} then jsonb_build_object('challengeId', ${outboxJobs.payload}->>'challengeId') else ${outboxJobs.payload} end`;
+    return sql`case
+      when ${outboxJobs.jobType} = ${TRACKING_CODE_JOB_TYPE} then jsonb_build_object('challengeId', ${outboxJobs.payload}->>'challengeId')
+      when ${outboxJobs.jobType} = ${STAFF_INVITATION_JOB_TYPE} then ${outboxJobs.payload} - 'toAddress'
+      else ${outboxJobs.payload} end`;
   }
   return sql`case
     when ${outboxJobs.jobType} = ${TRACKING_CODE_JOB_TYPE} then jsonb_build_object('challengeId', ${outboxJobs.payload}->>'challengeId')
+    when ${outboxJobs.jobType} = ${STAFF_INVITATION_JOB_TYPE} then ${outboxJobs.payload} - 'toAddress'
     when ${outboxJobs.jobType} = ${CUSTOMER_EMAIL_JOB_TYPE} then jsonb_strip_nulls(jsonb_build_object(
       'leadId', ${outboxJobs.payload}->'leadId',
       'template', ${outboxJobs.payload}->'template',
