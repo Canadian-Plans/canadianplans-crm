@@ -383,6 +383,24 @@ the S3 endpoint and region.
 
 ## 6. GitHub: one environment
 
+> **Canadian Plans: do not paste this section's values.** The environment
+> name, repository, bucket and every value in the secrets table below are the
+> GT Sales deployment's (`backup-gt-sales`, `GT-Sales/crm`, Supabase project
+> `xykrphbgpwisqacpyeiv`), inherited with this runbook. Canadian Plans uses
+> the environment `backup-canadian-plans` and its own values: Supabase project
+> `ixbhodlvfyxjctpsjibj` (`us-west-2`, docs/CANADIAN_PLANS.md), its own
+> `backup_reader` login, storage S3 key and Backblaze bucket and key, and its
+> own `age` recipient. Take the pooler host and storage endpoint from that
+> project's Supabase settings, not from the table.
+>
+> Nothing in the backup job checks that `SOURCE_DATABASE_URL` belongs to
+> `SUPABASE_PROJECT_REF` (the job only requires the ref to be set), so a GT
+> Sales value pasted here would back up the GT Sales database under the
+> Canadian Plans deployment without an error. Before the first manual run,
+> check that the project ref inside `SOURCE_DATABASE_URL` (the part after
+> `backup_reader.`), the storage endpoint host and `SUPABASE_PROJECT_REF` are
+> the same project, and that it is `ixbhodlvfyxjctpsjibj`.
+
 Owner decision 2026-11-06: one GitHub Environment, `backup-gt-sales`, used by
 all three workflows, with one bucket-only B2 key (Read and Write, restricted
 to `gt-sales-crm-archive`) in place of the three narrow keys of step 3.4.
