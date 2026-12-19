@@ -21,6 +21,7 @@ import {
   type BackupRunDependencies,
   type BackupRunSummary,
 } from './run.js';
+import { assertSourcesMatchProject } from './source-identity.js';
 import { PsqlSourceCompletenessGuard, S3StorageSourceReader } from './sources.js';
 
 /**
@@ -67,6 +68,12 @@ export function buildBackupDependencies(
     secretAccessKey: requiredEnv('SOURCE_STORAGE_SECRET_ACCESS_KEY', env),
   };
   const supabaseProjectRef = requiredEnv('SUPABASE_PROJECT_REF', env);
+  // Before anything connects: the three source settings must name one project.
+  assertSourcesMatchProject({
+    databaseUrl: sourceDatabaseUrl,
+    storageEndpoint: storageConfig.endpoint,
+    projectRef: supabaseProjectRef,
+  });
   const ageRecipient = requiredEnv('RECOVERY_AGE_RECIPIENT', env);
   const archiveConfig = {
     endpoint: requiredEnv('B2_ARCHIVE_ENDPOINT', env),

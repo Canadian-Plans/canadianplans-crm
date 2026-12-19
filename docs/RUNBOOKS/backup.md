@@ -393,13 +393,12 @@ the S3 endpoint and region.
 > own `age` recipient. Take the pooler host and storage endpoint from that
 > project's Supabase settings, not from the table.
 >
-> Nothing in the backup job checks that `SOURCE_DATABASE_URL` belongs to
-> `SUPABASE_PROJECT_REF` (the job only requires the ref to be set), so a GT
-> Sales value pasted here would back up the GT Sales database under the
-> Canadian Plans deployment without an error. Before the first manual run,
-> check that the project ref inside `SOURCE_DATABASE_URL` (the part after
-> `backup_reader.`), the storage endpoint host and `SUPABASE_PROJECT_REF` are
-> the same project, and that it is `ixbhodlvfyxjctpsjibj`.
+> The backup job refuses a mismatch: it stops before connecting, with
+> `source_project_mismatch`, when the project in `SOURCE_DATABASE_URL` (the
+> part after `backup_reader.`), the one in `SOURCE_STORAGE_ENDPOINT` and
+> `SUPABASE_PROJECT_REF` are not the same. That only proves the three agree
+> with each other, so still check that the project is
+> `ixbhodlvfyxjctpsjibj` before the first manual backup.
 
 Owner decision 2026-11-06: one GitHub Environment, `backup-gt-sales`, used by
 all three workflows, with one bucket-only B2 key (Read and Write, restricted
