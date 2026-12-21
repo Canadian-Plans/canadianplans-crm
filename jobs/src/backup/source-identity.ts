@@ -54,25 +54,31 @@ function databaseProjectRef(databaseUrl: string): string {
   );
 }
 
-/** The project a Supabase Storage S3 endpoint belongs to: `<ref>.storage.supabase.co`. */
-function storageProjectRef(storageEndpoint: string): string {
+/**
+ * The project a Supabase Storage S3 endpoint belongs to:
+ * `<ref>.storage.supabase.co` (or `<ref>.supabase.co`). A deployment whose
+ * documents live in Cloudflare R2 (canadian-plans, docs/CANADIAN_PLANS.md:
+ * "R2_*, still Cloudflare R2") points at `<account>.r2.cloudflarestorage.com`,
+ * which names no Supabase project: that endpoint returns null and only the
+ * database is compared. Any other host still fails closed.
+ */
+function storageProjectRef(storageEndpoint: string): string | null {
   const url = parseUrl(storageEndpoint, 'SOURCE_STORAGE_ENDPOINT');
   const match = /^([a-z0-9]+)\.(?:storage\.)?supabase\.co$/i.exec(url.hostname);
-  if (!match?.[1]) {
-    throw new BackupSourceMismatchError(
-      'SOURCE_STORAGE_ENDPOINT does not name a Supabase project: expected https://<project-ref>.storage.supabase.co/storage/v1/s3',
-    );
-  }
-  return match[1].toLowerCase();
+  if (match?.[1]) return match[1].toLowerCase();
+  if (/^[a-z0-9]+\.(?:[a-z]+\.)?r2\.cloudflarestorage\.com$/i.test(url.hostname)) return null;
+  throw new BackupSourceMismatchError(
+    'SOURCE_STORAGE_ENDPOINT does not name a Supabase project or a Cloudflare R2 account: expected https://<project-ref>.storage.supabase.co/storage/v1/s3 or https://<account-id>.r2.cloudflarestorage.com',
+  );
 }
 
 export function assertSourcesMatchProject(identity: BackupSourceIdentity): void {
   const expected = identity.projectRef.trim().toLowerCase();
   const database = databaseProjectRef(identity.databaseUrl);
   const storage = storageProjectRef(identity.storageEndpoint);
-  if (database !== expected || storage !== expected) {
+  if (database !== expected || (storage !== null && storage !== expected)) {
     throw new BackupSourceMismatchError(
-      `source_project_mismatch: SUPABASE_PROJECT_REF is ${expected}, SOURCE_DATABASE_URL names ${database}, SOURCE_STORAGE_ENDPOINT names ${storage}`,
+      `source_project_mismatch: SUPABASE_PROJECT_REF is ${expected}, SOURCE_DATABASE_URL names ${database}, SOURCE_STORAGE_ENDPOINT names ${storage ?? 'a Cloudflare R2 account'}`,
     );
   }
 }

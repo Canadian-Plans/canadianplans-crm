@@ -68,6 +68,35 @@ describe('assertSourcesMatchProject', () => {
     expect(error.message).toContain('does not name a Supabase project');
   });
 
+  it('accepts a Cloudflare R2 storage endpoint and still checks the database', () => {
+    const r2 = 'https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com';
+    expect(() => assertSourcesMatchProject({ ...GOOD, storageEndpoint: r2 })).not.toThrow();
+    expect(() =>
+      assertSourcesMatchProject({
+        ...GOOD,
+        storageEndpoint: 'https://0123456789abcdef0123456789abcdef.eu.r2.cloudflarestorage.com',
+      }),
+    ).not.toThrow();
+    const error = catchError(() =>
+      assertSourcesMatchProject({
+        ...GOOD,
+        storageEndpoint: r2,
+        databaseUrl: 'postgresql://backup_reader.otherref:pw@host.example:5432/postgres',
+      }),
+    );
+    expect(error.message).toContain('SOURCE_DATABASE_URL names otherref');
+  });
+
+  it('does not take a look-alike R2 host', () => {
+    const error = catchError(() =>
+      assertSourcesMatchProject({
+        ...GOOD,
+        storageEndpoint: 'https://acct.r2.cloudflarestorage.com.evil.example',
+      }),
+    );
+    expect(error.message).toContain('does not name a Supabase project');
+  });
+
   it('fails closed when the storage endpoint is not a Supabase one', () => {
     const error = catchError(() =>
       assertSourcesMatchProject({ ...GOOD, storageEndpoint: 'https://s3.example.com/bucket' }),
