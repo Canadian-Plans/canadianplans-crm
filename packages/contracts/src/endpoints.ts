@@ -1,4 +1,12 @@
 import {
+  centralActivityQuerySchema,
+  centralActivityResponseSchema,
+  centralOverviewResponseSchema,
+  centralPeopleResponseSchema,
+} from './central-sales';
+import { centralSettingsRequestSchema, centralSettingsResponseSchema } from './central-sales';
+import { centralSalesRequestSchema, centralSalesResponseSchema } from './central-sales';
+import {
   aiAutomationTokenRequestSchema,
   aiAutomationReviseRequestSchema,
   aiAutomationSimulateRequestSchema,
@@ -14,6 +22,33 @@ import {
   reviewFileRequestSchema,
   reviewFileResponseSchema,
 } from './files';
+import {
+  archiveConnectionResponseSchema,
+  connectionResponseSchema,
+  listConnectionsResponseSchema,
+  saveConnectionRequestSchema,
+  testConnectionResponseSchema,
+} from './automation-connections';
+import {
+  addAppNoteRequestSchema,
+  addAppTaskRequestSchema,
+  appKeyResponseSchema,
+  appLeadResponseSchema,
+  appOptionsResponseSchema,
+  appRecordResponseSchema,
+  appSubscriptionResponseSchema,
+  connectedAppsResponseSchema,
+  createAppKeyRequestSchema,
+  connectedAppOptionsResponseSchema,
+  createAppKeyResponseSchema,
+  listAppMessagesResponseSchema,
+  listAppLeadsQuerySchema,
+  listAppLeadsResponseSchema,
+  saveAppSubscriptionRequestSchema,
+  sendAppEmailRequestSchema,
+  sendAppEmailResponseSchema,
+  updateAppLeadRequestSchema,
+} from './connected-apps';
 import {
   activateFlowRequestSchema,
   createFlowRequestSchema,
@@ -45,6 +80,7 @@ import {
   updateEmailSettingsRequestSchema,
   updateEmailTemplateRequestSchema,
 } from './customer-email';
+import { siteBrandingResponseSchema, updateSiteBrandingRequestSchema } from './site-branding';
 import {
   IDEMPOTENCY_KEY_HEADER,
   createLeadRequestSchema,
@@ -102,6 +138,7 @@ import {
   TRACKING_GRANT_HEADER,
   createTrackedChangeRequestSchema,
   trackedChangeResponseSchema,
+  trackedUploadResponseSchema,
   trackingCodeRequestSchema,
   trackingCodeResponseSchema,
   trackingOrderLinkRequestSchema,
@@ -141,6 +178,7 @@ import {
 } from './saved-views';
 import {
   listAssignableMembersResponseSchema,
+  listStaffPhotosResponseSchema,
   updateStaffProfileRequestSchema,
   updateStaffProfileResponseSchema,
 } from './members';
@@ -155,6 +193,11 @@ import {
   setMemberRolesRequestSchema,
   setMemberRolesResponseSchema,
   staffWorkspaceAccessResponseSchema,
+  centralStaffRequestSchema,
+  centralStaffResponseSchema,
+  centralInviteRequestSchema,
+  centralInviteResponseSchema,
+  centralAdminSessionResponseSchema,
   staffWorkspacesResponseSchema,
 } from './staff-auth';
 import {
@@ -240,7 +283,7 @@ import {
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 
 /** How the operation is authenticated. Drives the OpenAPI security requirement. */
-export type EndpointAuth = 'public' | 'staff' | 'website' | 'customer' | 'machine';
+export type EndpointAuth = 'public' | 'staff' | 'website' | 'customer' | 'machine' | 'app';
 
 export interface EndpointHeader {
   readonly name: string;
@@ -317,6 +360,14 @@ const IDEMPOTENCY_KEY: EndpointHeader = {
     'Optional; with submit, a retry with the same key and body within 24 hours returns the lead already created (replayed: true).',
 };
 
+/** Optional: the same value on a retry finds what the first try made instead of making another. */
+const APP_IDEMPOTENCY_HEADER: EndpointHeader = {
+  name: 'Idempotency-Key',
+  required: false,
+  description:
+    'Up to 200 characters, the same on every try of one action: a repeat changes nothing and is answered as the first was.',
+};
+
 export const endpoints: readonly EndpointDef[] = [
   {
     operationId: 'getHealth',
@@ -349,6 +400,96 @@ export const endpoints: readonly EndpointDef[] = [
     response: joinCheckResponseSchema,
   },
 
+  {
+    operationId: 'centralSites',
+    method: 'GET',
+    path: '/api/v1/staff/central/sites',
+    summary: 'List the active sites assigned to the central operator without claiming invitations.',
+    auth: 'staff',
+    successStatus: 200,
+    response: staffWorkspacesResponseSchema,
+  },
+  {
+    operationId: 'centralOverview',
+    method: 'GET',
+    path: '/api/v1/staff/central/overview',
+    summary:
+      'Per assigned site: new leads of the last 30 UTC days, staff, invitations, unsettled background jobs, unpriced plans and whether it saved its own AI models. Counts only; null where the site role does not allow the figure.',
+    auth: 'staff',
+    successStatus: 200,
+    response: centralOverviewResponseSchema,
+  },
+  {
+    operationId: 'centralPeople',
+    method: 'GET',
+    path: '/api/v1/staff/central/people',
+    summary:
+      'Active staff and unaccepted invitations, expired ones included, on each assigned site where the caller may invite staff. Members carry no email address.',
+    auth: 'staff',
+    successStatus: 200,
+    response: centralPeopleResponseSchema,
+  },
+  {
+    operationId: 'centralActivity',
+    method: 'GET',
+    path: '/api/v1/staff/central/activity',
+    summary:
+      'The audit log of the assigned sites the caller owns, newest first, 50 at a time: who, what, when and on which plan, automation, template, field, job post, member or lead. Recorded values and customer details are never returned.',
+    auth: 'staff',
+    successStatus: 200,
+    query: centralActivityQuerySchema,
+    response: centralActivityResponseSchema,
+  },
+  {
+    operationId: 'centralStaff',
+    method: 'POST',
+    path: '/api/v1/staff/central/staff',
+    summary: 'Find, invite, update or revoke one staff membership on an assigned site.',
+    auth: 'staff',
+    successStatus: 200,
+    request: centralStaffRequestSchema,
+    response: centralStaffResponseSchema,
+  },
+  {
+    operationId: 'centralInvite',
+    method: 'POST',
+    path: '/api/v1/staff/central/invitations',
+    summary: 'Invite one address to one or more assigned sites with one email.',
+    auth: 'staff',
+    successStatus: 200,
+    request: centralInviteRequestSchema,
+    response: centralInviteResponseSchema,
+  },
+  {
+    operationId: 'centralSales',
+    method: 'POST',
+    path: '/api/v1/staff/central/sales',
+    summary: 'Count new leads, orders, won leads and sales by UTC day and assigned site.',
+    auth: 'staff',
+    successStatus: 200,
+    request: centralSalesRequestSchema,
+    response: centralSalesResponseSchema,
+  },
+  {
+    operationId: 'centralSettings',
+    method: 'POST',
+    path: '/api/v1/staff/central/report-settings',
+    summary: 'Read or change shared report defaults with revision checking.',
+    auth: 'staff',
+    successStatus: 200,
+    request: centralSettingsRequestSchema,
+    response: centralSettingsResponseSchema,
+  },
+  {
+    operationId: 'centralAdminSession',
+    method: 'GET',
+    path: '/api/v1/staff/central/session',
+    summary: 'Verify the active central admin grant. Site permissions are checked separately.',
+    auth: 'staff',
+    successStatus: 200,
+    response: centralAdminSessionResponseSchema,
+  },
+
   // Staff — bootstrap and workspace access
   {
     operationId: 'listStaffWorkspaces',
@@ -363,11 +504,31 @@ export const endpoints: readonly EndpointDef[] = [
     operationId: 'updateStaffProfile',
     method: 'PATCH',
     path: '/api/v1/staff/profile',
-    summary: "Set the caller's own display name on every site they belong to.",
+    summary: "Set the caller's own display name and photo on every site they belong to.",
     auth: 'staff',
     successStatus: 200,
     request: updateStaffProfileRequestSchema,
     response: updateStaffProfileResponseSchema,
+  },
+  {
+    operationId: 'listStaffPhotos',
+    method: 'GET',
+    path: '/api/v1/staff/photos',
+    summary: "List the photos of the caller and of the active staff on the caller's sites.",
+    auth: 'staff',
+    successStatus: 200,
+    response: listStaffPhotosResponseSchema,
+  },
+  {
+    operationId: 'updateSiteBranding',
+    method: 'PUT',
+    path: '/api/v1/staff/workspaces/{workspaceId}/branding',
+    summary:
+      "Save the site's accent colour and logo inside the admin (integration management); nulls reset them.",
+    auth: 'staff',
+    successStatus: 200,
+    request: updateSiteBrandingRequestSchema,
+    response: siteBrandingResponseSchema,
   },
   {
     operationId: 'getStaffWorkspaceAccess',
@@ -1143,6 +1304,187 @@ export const endpoints: readonly EndpointDef[] = [
     response: flowCatalogResponseSchema,
   },
   {
+    operationId: 'listAutomationConnections',
+    method: 'GET',
+    path: '/api/v1/staff/workspaces/{workspaceId}/automation-connections',
+    summary:
+      'The apps the site’s automations can send a lead to (integration management); a key is never in the answer.',
+    auth: 'staff',
+    successStatus: 200,
+    response: listConnectionsResponseSchema,
+  },
+  {
+    operationId: 'createAutomationConnection',
+    method: 'POST',
+    path: '/api/v1/staff/workspaces/{workspaceId}/automation-connections',
+    summary: 'Add an app to send leads to (integration management). Its key is stored sealed.',
+    auth: 'staff',
+    successStatus: 201,
+    request: saveConnectionRequestSchema,
+    response: connectionResponseSchema,
+  },
+  {
+    operationId: 'updateAutomationConnection',
+    method: 'PUT',
+    path: '/api/v1/staff/workspaces/{workspaceId}/automation-connections/{connectionId}',
+    summary:
+      'Change an app (integration management). Without a new key the stored one stays, unless the address moves to another host.',
+    auth: 'staff',
+    successStatus: 200,
+    request: saveConnectionRequestSchema,
+    response: connectionResponseSchema,
+  },
+  {
+    operationId: 'archiveAutomationConnection',
+    method: 'POST',
+    path: '/api/v1/staff/workspaces/{workspaceId}/automation-connections/{connectionId}/archive',
+    summary: 'Remove an app and erase its key; steps that send to it are skipped.',
+    auth: 'staff',
+    successStatus: 200,
+    response: archiveConnectionResponseSchema,
+  },
+  {
+    operationId: 'testAutomationConnection',
+    method: 'POST',
+    path: '/api/v1/staff/workspaces/{workspaceId}/automation-connections/{connectionId}/test',
+    summary: 'Send one made-up lead to an app now and answer whether it arrived.',
+    auth: 'staff',
+    successStatus: 200,
+    response: testConnectionResponseSchema,
+  },
+  {
+    operationId: 'getConnectedApps',
+    method: 'GET',
+    path: '/api/v1/staff/workspaces/{workspaceId}/connected-apps',
+    summary:
+      'What each connected app is told, and the keys apps work leads with (integration management).',
+    auth: 'staff',
+    successStatus: 200,
+    response: connectedAppsResponseSchema,
+  },
+  {
+    operationId: 'getConnectedAppOptions',
+    method: 'GET',
+    path: '/api/v1/staff/workspaces/{workspaceId}/connected-apps/options',
+    summary:
+      'The names an app uses for this site’s statuses, fields and emails (integration management).',
+    auth: 'staff',
+    successStatus: 200,
+    response: connectedAppOptionsResponseSchema,
+  },
+  {
+    operationId: 'listAppMessages',
+    method: 'GET',
+    path: '/api/v1/staff/workspaces/{workspaceId}/connected-apps/messages',
+    summary:
+      'The newest messages to connected apps and whether they arrived (integration management).',
+    auth: 'staff',
+    successStatus: 200,
+    response: listAppMessagesResponseSchema,
+  },
+  {
+    operationId: 'saveAppSubscription',
+    method: 'PUT',
+    path: '/api/v1/staff/workspaces/{workspaceId}/connected-apps/subscriptions/{connectionId}',
+    summary: 'Choose what a connected app is told about leads (integration management).',
+    auth: 'staff',
+    successStatus: 200,
+    request: saveAppSubscriptionRequestSchema,
+    response: appSubscriptionResponseSchema,
+  },
+  {
+    operationId: 'createAppKey',
+    method: 'POST',
+    path: '/api/v1/staff/workspaces/{workspaceId}/connected-apps/keys',
+    summary:
+      'Make a key an app works leads with (integration management). The key is in this answer only.',
+    auth: 'staff',
+    successStatus: 201,
+    request: createAppKeyRequestSchema,
+    response: createAppKeyResponseSchema,
+  },
+  {
+    operationId: 'revokeAppKey',
+    method: 'POST',
+    path: '/api/v1/staff/workspaces/{workspaceId}/connected-apps/keys/{keyId}/revoke',
+    summary: 'Stop a key at once, for good (integration management).',
+    auth: 'staff',
+    successStatus: 200,
+    response: appKeyResponseSchema,
+  },
+  {
+    operationId: 'appOptions',
+    method: 'GET',
+    path: '/api/v1/apps/options',
+    summary: 'The site’s lead types, statuses, fields and saved emails, and what this key may do.',
+    auth: 'app',
+    successStatus: 200,
+    response: appOptionsResponseSchema,
+  },
+  {
+    operationId: 'appListLeads',
+    method: 'GET',
+    path: '/api/v1/apps/leads',
+    summary: 'List leads by type, status or date received, oldest first (`leads:read`).',
+    auth: 'app',
+    successStatus: 200,
+    query: listAppLeadsQuerySchema,
+    response: listAppLeadsResponseSchema,
+  },
+  {
+    operationId: 'appGetLead',
+    method: 'GET',
+    path: '/api/v1/apps/leads/{leadId}',
+    summary: 'Read one lead (`leads:read`).',
+    auth: 'app',
+    successStatus: 200,
+    response: appLeadResponseSchema,
+  },
+  {
+    operationId: 'appUpdateLead',
+    method: 'PATCH',
+    path: '/api/v1/apps/leads/{leadId}',
+    summary: 'Change a lead’s status or details, by the same rules as staff (`leads:write`).',
+    auth: 'app',
+    successStatus: 200,
+    request: updateAppLeadRequestSchema,
+    response: appLeadResponseSchema,
+  },
+  {
+    operationId: 'appAddNote',
+    method: 'POST',
+    path: '/api/v1/apps/leads/{leadId}/notes',
+    summary: 'Add a note to a lead (`notes:write`).',
+    auth: 'app',
+    successStatus: 201,
+    request: addAppNoteRequestSchema,
+    response: appRecordResponseSchema,
+    headers: [APP_IDEMPOTENCY_HEADER],
+  },
+  {
+    operationId: 'appAddTask',
+    method: 'POST',
+    path: '/api/v1/apps/leads/{leadId}/tasks',
+    summary: 'Add a task to a lead (`tasks:write`).',
+    auth: 'app',
+    successStatus: 201,
+    request: addAppTaskRequestSchema,
+    response: appRecordResponseSchema,
+    headers: [APP_IDEMPOTENCY_HEADER],
+  },
+  {
+    operationId: 'appSendEmail',
+    method: 'POST',
+    path: '/api/v1/apps/leads/{leadId}/emails',
+    summary:
+      'Email the lead’s customer from the site, or answer why a series should stop (`emails:send`).',
+    auth: 'app',
+    successStatus: 200,
+    request: sendAppEmailRequestSchema,
+    response: sendAppEmailResponseSchema,
+    headers: [APP_IDEMPOTENCY_HEADER],
+  },
+  {
     operationId: 'getAutomation',
     method: 'GET',
     path: '/api/v1/staff/workspaces/{workspaceId}/automations/{key}',
@@ -1375,6 +1717,37 @@ export const endpoints: readonly EndpointDef[] = [
     query: aiUsageQuerySchema,
     response: aiUsageResponseSchema,
   },
+  {
+    operationId: 'centralDirectory',
+    method: 'GET',
+    path: '/api/v1/staff/central/workspaces/{workspaceId}/members',
+    summary: 'List active staff on an owned site with a live central grant.',
+    auth: 'staff',
+    successStatus: 200,
+    response: listAssignableMembersResponseSchema,
+  },
+  {
+    operationId: 'centralModels',
+    method: 'GET',
+    path: '/api/v1/staff/central/workspaces/{workspaceId}/ai/model-settings',
+    summary:
+      "Central owners only. The site's Ask AI models: the allowed list and default it saved, the Gateway catalogue's language models to choose from (name, vendor, short description, price per million tokens), the deployment's own models and hosts, and whether migration 0040 is applied; ids and names only (owner only, the AI usage page's action).",
+    auth: 'staff',
+    successStatus: 200,
+    response: aiModelSettingsResponseSchema,
+  },
+  {
+    operationId: 'saveCentralModels',
+    method: 'PUT',
+    path: '/api/v1/staff/central/workspaces/{workspaceId}/ai/model-settings',
+    summary:
+      "Central owners only. Save the site's Ask AI models: 1 to 8 Gateway ids, each checked against the catalogue read for the save, and the default among them (owner only). 400 `invalid_request` (`details.reason: 'model_unavailable'`) for an id the catalogue does not hold; 503 `ai_models_unavailable` (`details.reason` `storage` or `catalogue`).",
+    auth: 'staff',
+    successStatus: 200,
+    request: updateAiModelSettingsRequestSchema,
+    response: updateAiModelSettingsResponseSchema,
+  },
+
   {
     operationId: 'getAiModelSettings',
     method: 'GET',
@@ -1785,11 +2158,12 @@ export const endpoints: readonly EndpointDef[] = [
     operationId: 'finalizeTrackedOrderUpload',
     method: 'POST',
     path: '/api/v1/website/tracking/orders/{reference}/uploads/{uploadId}/finalize',
-    summary: 'Verify the uploaded document and add it to the order’s pending change request.',
+    summary:
+      'Verify the uploaded document: the order’s first of its type becomes its document, any other joins the pending change request.',
     auth: 'customer',
     successStatus: 200,
     request: finalizeUploadRequestSchema,
-    response: trackedChangeResponseSchema,
+    response: trackedUploadResponseSchema,
     headers: [CUSTOMER_GRANT],
   },
 ];

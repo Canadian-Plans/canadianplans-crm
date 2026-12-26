@@ -24,7 +24,7 @@ export type ErrorKind =
 
 const OFFLINE_STATUSES = new Set([0, 502, 503, 504]);
 const SERVER_CODES = new Set(['internal_error', 'persistence_unavailable']);
-const SESSION_CODES = new Set(['missing_session', 'invalid_session']);
+const SESSION_CODES = new Set(['missing_session', 'invalid_session', 'mfa_required']);
 const PERMISSION_CODES = new Set([
   'permission_denied',
   'membership_missing',
@@ -95,6 +95,8 @@ const KNOWN: Record<string, string | ((action: string) => string)> = {
   rate_limited: 'Too many requests in a short time. Wait a minute, then try again.',
   payload_too_large: 'That is too much to send at once. Make it smaller and try again.',
   feature_not_ready: 'This part of the CRM is not switched on for this site yet. Ask the owner.',
+  branding_not_ready:
+    'Branding can’t be saved until a database update is applied. Ask whoever looks after the CRM’s database to apply it, then try again.',
   idempotency_in_progress:
     'The CRM is still finishing your last request. Wait a few seconds, then reload the page.',
   idempotency_conflict: `This request clashes with one sent a moment ago. ${RELOAD}`,
@@ -102,6 +104,7 @@ const KNOWN: Record<string, string | ((action: string) => string)> = {
   // Leads
   lead_not_found: 'This lead no longer exists. Go back to the leads list and reload it.',
   lead_trashed: 'This lead is archived. Restore it first, then try again.',
+  lead_stage_locked: 'Use the legacy admin to change lead stages for this site until cutover.',
   illegal_stage_move:
     'A lead of this type cannot move to that stage from where it is. Pick one of the stages offered.',
   illegal_transition:
@@ -113,7 +116,7 @@ const KNOWN: Record<string, string | ((action: string) => string)> = {
     'Some required documents are missing or not approved yet. Approve them on the Documents card, then try again.',
   document_override_reason_required: 'Write a reason for moving on without the documents.',
   documents_override_not_allowed:
-    'Only the owner or someone with the Orders role can move on without the documents. Ask them to do it.',
+    'Only the owner or a manager can move on without the documents. Ask them to do it.',
   cancellation_reason_required: 'Write a reason for cancelling, then try again.',
   external_ref_taken: 'Another lead already has that order number. Use a different one.',
   lead_id_taken: 'A lead with this id already exists. Reload the page.',
@@ -192,6 +195,14 @@ const KNOWN: Record<string, string | ((action: string) => string)> = {
     'This site has as many email templates as it can hold. Archive one you no longer use first.',
 
   // Automations
+  connection_not_found: 'This app is no longer connected. Choose another one.',
+  connection_limit_reached:
+    'This site has as many connected apps as it can hold. Remove one you no longer use first.',
+  connection_secret_required:
+    'Enter the key again. The saved one is only ever sent to the address it was added for.',
+  app_key_not_found: `This key no longer exists. ${RELOAD}`,
+  app_key_limit_reached:
+    'This site has as many app keys as it can hold. Remove one you no longer use first.',
   automation_not_found: `This automation no longer exists. ${RELOAD}`,
   automation_limit_reached:
     'This site has as many automations as it can hold. Archive one you no longer use first.',

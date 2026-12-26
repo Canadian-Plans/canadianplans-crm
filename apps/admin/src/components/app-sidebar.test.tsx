@@ -20,6 +20,10 @@ vi.mock('./ai/assistant-provider', () => ({
   useOptionalAssistant: () => ({ conversations: { enabled: askAi.enabled } }),
 }));
 vi.mock('../lib/api', () => ({
+  BackendError: class extends Error {},
+  getCentralSession: async () => {
+    throw new Error('unavailable');
+  },
   listWorkspaceMembers: (...args: unknown[]) => listWorkspaceMembers(...args),
   getLeadsSummary: (...args: unknown[]) => getLeadsSummary(...args),
 }));
@@ -179,7 +183,7 @@ describe('AppSidebar', () => {
     }
   });
 
-  it('shows Hiring to the Hiring role and hides it from other roles', () => {
+  it('shows Hiring to agents and hides it from roles that do not work it', () => {
     usePathname.mockReturnValue('/w/canadian-plans/leads');
     membership.roles = ['hiring'];
     const hiring = renderSidebar('canadian-plans');
@@ -204,7 +208,12 @@ describe('AppSidebar', () => {
     ).toEqual(['Hiring', 'Settings']);
     hiring.unmount();
 
-    membership.roles = ['leads', 'viewer'];
+    membership.roles = ['leads'];
+    const agent = renderSidebar('canadian-plans');
+    expect(screen.getByRole('link', { name: /^hiring$/i })).toBeTruthy();
+    agent.unmount();
+
+    membership.roles = ['viewer'];
     renderSidebar('canadian-plans');
     expect(screen.queryByRole('link', { name: /^hiring$/i })).toBeNull();
   });

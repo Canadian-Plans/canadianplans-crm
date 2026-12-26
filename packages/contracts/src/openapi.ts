@@ -56,6 +56,12 @@ const securitySchemes: JsonObject = {
     description:
       'Per-site service credential (`cpsk_…`); resolves to one workspace and its scopes.',
   },
+  appKey: {
+    type: 'http',
+    scheme: 'bearer',
+    description:
+      'A connected app’s key (`cpak_…`), made in Settings → Connected apps; resolves to one site and what it may do.',
+  },
   machineSignature: {
     type: 'apiKey',
     in: 'header',
@@ -73,6 +79,8 @@ function securityFor(auth: EndpointAuth): JsonObject[] {
     case 'website':
     case 'customer':
       return [{ websiteCredential: [] }];
+    case 'app':
+      return [{ appKey: [] }];
     case 'machine':
       return [{ machineSignature: [] }];
   }

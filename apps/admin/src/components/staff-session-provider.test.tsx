@@ -76,6 +76,47 @@ it('swaps only the token when the same user refreshes, without reloading the scr
   expect(mocks.load).toHaveBeenCalledTimes(2);
 });
 
+it('loads sites once for overlapping notifications of the same session', async () => {
+  const session = { access_token: 'same', user: { id: 'u1' } };
+  mocks.load.mockResolvedValue({
+    workspaces: [],
+    requestId: '70000000-0000-4000-8000-000000000003',
+  });
+  render(
+    <StaffSessionProvider>
+      <Status />
+    </StaffSessionProvider>,
+  );
+  await screen.findByText('signed_out:none');
+  act(() => {
+    mocks.changed?.('INITIAL_SESSION', session);
+    mocks.changed?.('SIGNED_IN', session);
+  });
+  await screen.findByText('signed_in:same');
+  expect(mocks.load).toHaveBeenCalledTimes(1);
+});
+
+it('starts a fresh check after logout even when the same session returns', async () => {
+  const session = { access_token: 'same', user: { id: 'u1' } };
+  mocks.load.mockResolvedValue({
+    workspaces: [],
+    requestId: '70000000-0000-4000-8000-000000000003',
+  });
+  render(
+    <StaffSessionProvider>
+      <Status />
+    </StaffSessionProvider>,
+  );
+  await screen.findByText('signed_out:none');
+  act(() => {
+    mocks.changed?.('SIGNED_IN', session);
+    mocks.changed?.('SIGNED_OUT', null);
+    mocks.changed?.('SIGNED_IN', session);
+  });
+  await screen.findByText('signed_in:same');
+  expect(mocks.load).toHaveBeenCalledTimes(2);
+});
+
 it('ignores a workspace response arriving after logout', async () => {
   let finish: ((value: StaffWorkspacesResponse) => void) | undefined;
   mocks.load.mockReturnValue(
@@ -121,4 +162,42 @@ it('ignores an older response after switching accounts', async () => {
     finish?.({ workspaces: [], requestId: '70000000-0000-4000-8000-000000000001' }),
   );
   expect(screen.getByText('signed_in:new')).toBeTruthy();
+});
+
+it("updates one site's branding in place, without reloading the screen", async () => {
+  const SITE = '70000000-0000-4000-8000-000000000011';
+  mocks.load.mockResolvedValue({
+    workspaces: [
+      {
+        id: SITE,
+        slug: 'getcanadasim',
+        name: 'Get Canada Sim',
+        membershipId: '70000000-0000-4000-8000-000000000012',
+        roles: ['owner'],
+        branding: null,
+      },
+    ],
+    requestId: '70000000-0000-4000-8000-000000000013',
+  });
+  const seen: string[] = [];
+  let setBranding: ReturnType<typeof useStaffSession>['setWorkspaceBranding'] | undefined;
+  function Brand() {
+    const session = useStaffSession();
+    seen.push(session.status);
+    setBranding = session.setWorkspaceBranding;
+    return <p>{session.workspaces[0]?.branding?.accentColor ?? 'unbranded'}</p>;
+  }
+  render(
+    <StaffSessionProvider>
+      <Brand />
+    </StaffSessionProvider>,
+  );
+  await screen.findByText('unbranded');
+  act(() => mocks.changed?.('SIGNED_IN', { access_token: 'token', user: { id: 'u1' } }));
+  await waitFor(() => expect(seen.at(-1)).toBe('signed_in'));
+  seen.length = 0;
+  act(() => setBranding?.(SITE, { accentColor: '#0f766e', logo: null }));
+  await screen.findByText('#0f766e');
+  expect(seen).not.toContain('loading');
+  expect(mocks.load).toHaveBeenCalledTimes(1);
 });

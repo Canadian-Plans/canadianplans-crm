@@ -2,6 +2,7 @@ import { and, asc, eq, inArray, sql } from 'drizzle-orm';
 import {
   auditEvents,
   type DatabaseClient,
+  type StaffAccessRow,
   membershipRoles,
   memberships,
   roles,
@@ -21,10 +22,23 @@ import {
 import { permissionEffects, type StaffRoleName } from '@canadian-plans/types';
 import { z } from 'zod';
 
+import { readStaffBranding } from '../branding/store.js';
 import type { StaffAccessSnapshot, StaffAccessStore } from './authorization.js';
 import { queueStaffInvitationEmail } from './invitation-email.js';
 
 const permissionEffectSchema = z.enum(permissionEffects);
+
+export function parseStaffAccess(row: StaffAccessRow): StaffAccessSnapshot {
+  return {
+    membershipId: row.membershipId,
+    status: membershipStatusSchema.parse(row.status),
+    roles: row.roleNames.map((name) => staffRoleNameSchema.parse(name)),
+    permissions: row.permissionRows.map((permission) => ({
+      name: staffPermissionNameSchema.parse(permission.name),
+      effect: permissionEffectSchema.parse(permission.effect),
+    })),
+  };
+}
 
 interface StaffWorkspaceRow {
   [key: string]: unknown;
@@ -54,6 +68,8 @@ export interface InviteStaffInput {
   normalizedEmail: string;
   roleNames: readonly StaffRoleName[];
   requestId: string;
+  /** The caller queues one email for several sites in the same transaction. */
+  withoutEmail?: true;
 }
 
 export type RevokeResult =
@@ -89,13 +105,17 @@ export interface StaffInvitationStore {
   }): Promise<SetMemberRolesResult>;
   /** Owner: invitations not yet accepted and still claimable. */
   listInvitations(input: { actorId: string; workspaceId: string }): Promise<PendingInvitation[]>;
-  /** Owner: emails a pending invitation again; its 14 days are not reset. */
+  /**
+   * Emails a pending invitation again; its 14 days are not reset. `mayGive`
+   * is asked about the invitation's roles: `forbidden` when it says no.
+   */
   resendInvitation(input: {
     actorId: string;
     workspaceId: string;
     membershipId: string;
     requestId: string;
-  }): Promise<'queued' | 'not_found'>;
+    mayGive?: (roles: readonly StaffRoleName[]) => boolean;
+  }): Promise<'queued' | 'not_found' | 'forbidden'>;
 }
 
 export interface StaffStore extends StaffAccessStore {
@@ -164,6 +184,39 @@ async function pendingInvitationsIn(
   });
 }
 
+/**
+ * Whether the actor is an active manager here now and the target is neither an
+ * owner nor a manager. The target's row is locked first, so a role change that
+ * is under way (which locks it too, below) is settled before its roles are read.
+ */
+async function managerMayRemove(
+  tx: TenantTransaction,
+  input: { actorId: string; workspaceId: string; membershipId: string },
+): Promise<boolean> {
+  await tx.execute(sql`
+    select 1 from app.memberships m
+    where m.workspace_id = ${input.workspaceId}
+      and (m.id = ${input.membershipId} or m.user_id = ${input.actorId}::uuid)
+    order by m.id
+    for update of m
+  `);
+  const [row] = await tx.execute<{ [key: string]: unknown; allowed: boolean }>(sql`
+    select exists (
+      select 1 from app.memberships m
+      join app.membership_roles mr on mr.workspace_id = m.workspace_id and mr.membership_id = m.id
+      join app.roles r on r.workspace_id = mr.workspace_id and r.id = mr.role_id
+      where m.workspace_id = ${input.workspaceId} and m.user_id = ${input.actorId}::uuid
+        and m.membership_type = 'staff' and m.status = 'active' and r.name::text = 'manager'
+    ) and not exists (
+      select 1 from app.membership_roles mr
+      join app.roles r on r.workspace_id = mr.workspace_id and r.id = mr.role_id
+      where mr.workspace_id = ${input.workspaceId} and mr.membership_id = ${input.membershipId}
+        and r.name::text in ('owner', 'manager')
+    ) as allowed
+  `);
+  return row?.allowed === true;
+}
+
 export class DatabaseStaffStore implements StaffStore, StaffInvitationStore {
   constructor(private readonly database: StaffDatabase = defaultStaffDatabase) {}
 
@@ -188,12 +241,16 @@ export class DatabaseStaffStore implements StaffStore, StaffInvitationStore {
         from app.list_staff_workspaces()
       `);
 
+      // Settings → Branding, read for every site at once (the switcher shows
+      // each site's mark); none before migration 0060 is applied.
+      const branding = await readStaffBranding(tx);
       return rows.map((row) => ({
         id: row.id,
         slug: row.slug,
         name: row.name,
         membershipId: row.membershipId,
         roles: staffRoleNameSchema.array().parse(row.roleNames),
+        branding: branding.get(row.id) ?? null,
       }));
     });
   }
@@ -208,15 +265,7 @@ export class DatabaseStaffStore implements StaffStore, StaffInvitationStore {
     const row = await this.database.staffAccessSnapshot({ actorId, workspaceId });
     if (!row) return undefined;
 
-    return {
-      membershipId: row.membershipId,
-      status: membershipStatusSchema.parse(row.status),
-      roles: row.roleNames.map((name) => staffRoleNameSchema.parse(name)),
-      permissions: row.permissionRows.map((permission) => ({
-        name: staffPermissionNameSchema.parse(permission.name),
-        effect: permissionEffectSchema.parse(permission.effect),
-      })),
-    };
+    return parseStaffAccess(row);
   }
 
   async inviteStaff(input: InviteStaffInput): Promise<string> {
@@ -282,6 +331,7 @@ export class DatabaseStaffStore implements StaffStore, StaffInvitationStore {
           requestId: input.requestId,
           after: { status: 'pending', roles: input.roleNames },
         });
+        if (input.withoutEmail) return membership.id;
         // The invitation email, in the same transaction: no invitation without
         // its mail, no mail for an invitation that rolled back.
         await queueStaffInvitationEmail(tx, {
@@ -312,9 +362,9 @@ export class DatabaseStaffStore implements StaffStore, StaffInvitationStore {
         // Serialised per site: the site's active owners are locked (in id
         // order, so two removals cannot wait on each other) before anything is
         // decided, so two owners removing each other at once take turns, and
-        // the second finds its own membership already revoked. Removing a
-        // member is an owner's action (`staff.remove`), checked before this
-        // transaction began and checked again here against the locked rows.
+        // the second finds its own membership already revoked. Who may
+        // remove whom (`staff.remove`: an owner anyone, a manager agents) was
+        // checked in part before this transaction and is settled here.
         const owners = await tx.execute<{ id: string; userId: string | null }>(sql`
           select m.id, m.user_id as "userId"
           from app.memberships m
@@ -330,7 +380,7 @@ export class DatabaseStaffStore implements StaffStore, StaffInvitationStore {
           order by m.id
           for update of m
         `);
-        if (!owners.some((owner) => owner.userId === input.actorId)) return 'forbidden';
+        const actorIsOwner = owners.some((owner) => owner.userId === input.actorId);
 
         const [target] = await tx
           .select({ id: memberships.id, status: memberships.status, userId: memberships.userId })
@@ -343,6 +393,7 @@ export class DatabaseStaffStore implements StaffStore, StaffInvitationStore {
             ),
           )
           .limit(1);
+        if (!actorIsOwner && !(await managerMayRemove(tx, input))) return 'forbidden';
         if (!target) return 'not_found';
         if (target.userId === input.actorId) return 'self';
         if (target.status === 'revoked') return 'already_revoked';
@@ -420,7 +471,8 @@ export class DatabaseStaffStore implements StaffStore, StaffInvitationStore {
               eq(memberships.status, 'active'),
             ),
           )
-          .limit(1);
+          .limit(1)
+          .for('update');
         if (!target) return 'not_found';
         if (target.userId === input.actorId) return 'self';
         const wasOwner = owners.some((owner) => owner.id === target.id);
@@ -548,7 +600,8 @@ export class DatabaseStaffStore implements StaffStore, StaffInvitationStore {
     workspaceId: string;
     membershipId: string;
     requestId: string;
-  }): Promise<'queued' | 'not_found'> {
+    mayGive?: (roles: readonly StaffRoleName[]) => boolean;
+  }): Promise<'queued' | 'not_found' | 'forbidden'> {
     return this.database.withTenantTx(
       { actorId: input.actorId, workspaceId: input.workspaceId },
       async (tx) => {
@@ -556,6 +609,7 @@ export class DatabaseStaffStore implements StaffStore, StaffInvitationStore {
           (row) => row.membershipId === input.membershipId,
         );
         if (!invitation) return 'not_found';
+        if (input.mayGive && !input.mayGive(invitation.roles)) return 'forbidden';
         await queueStaffInvitationEmail(tx, {
           workspaceId: input.workspaceId,
           actorId: input.actorId,

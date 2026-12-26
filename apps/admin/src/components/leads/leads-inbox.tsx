@@ -1,24 +1,34 @@
 'use client';
 
 import Link from 'next/link';
-import { usePathname, useRouter, useSearchParams } from 'next/navigation';
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { usePathname } from 'next/navigation';
 import {
-  CUSTOM_PROPERTY_KEY_PREFIX,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+} from 'react';
+import {
   DEFAULT_LEAD_VIEW_STATE,
-  isValidLeadPropertyFilter,
+  isValidLeadListFilter,
   leadCountdownField,
   leadExportPropertyField,
   leadPropertyOperators,
   leadTypeCatalog,
   leadTypeEntry,
   leadTypeLabel,
-  SAVED_VIEW_LIMIT,
+  type FilterableLeadProperty,
   type LeadExportFilter,
+  type LeadOwnFilterKey,
   type LeadPropertyFilter,
   type LeadPropertyOperator,
+  type LeadStageDefinition,
   type LeadTableColumn,
   type SavedView,
+  type SavedViewState,
 } from '@canadian-plans/contracts';
 import {
   Button,
@@ -50,18 +60,12 @@ import {
   TableIcon,
   XIcon,
 } from 'lucide-react';
-import {
-  createSavedView,
-  deleteSavedView,
-  getLeadsSummary,
-  listSavedViews,
-  setLeadArchived,
-  updateSavedView,
-} from '../../lib/api';
+import { getLeadsSummary, prefetchStaffLead, setLeadArchived } from '../../lib/api';
 import { todayDay } from '../../lib/dates';
+import { replaceAddress } from '../../lib/shallow-url';
 import { memberName } from '../../lib/people';
 import { describeError } from '../../lib/error-text';
-import { errorReason, useResource } from '../../lib/use-resource';
+import { useResource } from '../../lib/use-resource';
 import { MenuItem, MenuPanel } from '../crm/menu';
 import { SidePanel } from '../crm/side-panel';
 import { dollarsToCents } from '../properties/property-value';
@@ -70,13 +74,22 @@ import {
   filterQueryForLeadType,
   inboxSearch,
   legacySearchParam,
-  parseInboxQuery,
   type InboxQuery,
 } from './inbox-query';
-import { LEAD_SEARCH_OPENED, peekLeadSearch, takeLeadSearch } from '../../lib/lead-search-handoff';
-import { propertyFilterParts, propertyOperatorLabel } from './lead-fields';
+import { useInboxViews } from './use-inbox-views';
+import { useInboxQuery } from './use-inbox-query';
+import {
+  localDayStart,
+  offeredProperties,
+  offeredSources,
+  propertyFilterParts,
+  propertyOperatorLabel,
+  sortedByLabel,
+} from './lead-fields';
 import { LeadExportDialog } from './lead-export-dialog';
-import { LeadRecord } from './lead-record';
+import { LeadRecordContent } from './lead-record';
+import { SegmentedControl } from '../affect/segmented-control-clean';
+import { LeadStepButtons, leadSteps, type LeadListing, type LeadStep } from './lead-steps';
 import { LeadsBoard } from './leads-board';
 import { LeadsTable, NO_LEAD_SELECTION, type LeadSelection } from './leads-table';
 import { SavedViewSwitcher } from './saved-view-switcher';
@@ -117,94 +130,78 @@ import {
   keepUnreadProperties,
   splitSort,
   takeLegacyHiddenColumns,
-  takeSiteTableDefaults,
-  useStableValue,
+  openingTableColumns,
+  rememberTableColumns,
+  siteTableDefaults,
+  type TableColumnChoice,
 } from './inbox-url';
 
 const SEARCH_DELAY_MS = 300;
+
+/** The filter list's keys for the lead's own fields; no property has them. */
+const STAGE_FIELD = 'stage';
+const ASSIGNEE_FIELD = 'assignee';
+const SOURCE_FIELD = 'source' satisfies LeadOwnFilterKey;
+const RECEIVED_FIELD = 'createdAt' satisfies LeadOwnFilterKey;
+
+/** How each of the lead's own fields is matched; a property by its kind's operators. */
+function filterOperators(field: FilterableLeadProperty): readonly LeadPropertyOperator[] {
+  switch (field.key) {
+    case STAGE_FIELD:
+    case ASSIGNEE_FIELD:
+      return ['eq'];
+    case SOURCE_FIELD:
+      return ['eq', 'in'];
+    case RECEIVED_FIELD:
+      return ['gte', 'lte', 'eq'];
+    default:
+      return leadPropertyOperators(field.kind);
+  }
+}
+
+/** The stages of these lead types in catalogue order, each key once. */
+function stagesOf(leadTypes: readonly string[]): LeadStageDefinition[] {
+  const byKey = new Map<string, LeadStageDefinition>();
+  for (const leadType of leadTypes) {
+    for (const stage of leadTypeEntry(leadType)?.stages ?? []) {
+      if (!byKey.has(stage.key)) byKey.set(stage.key, stage);
+    }
+  }
+  return [...byKey.values()];
+}
+
+/** The same columns, in any order. */
+function sameColumnSet(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((key) => b.includes(key));
+}
 
 const countFormat = new Intl.NumberFormat('en-CA');
 /** The most leads one bulk archive or restore changes. */
 const BULK_ARCHIVE_MAX = 100;
 
-/** What a failed saved-view call says to the person who made it. */
-function savedViewFailure(error: unknown): string {
-  const reason = errorReason(error);
-  if (reason === 'saved_view_name_taken') {
-    return 'You already have a view with that name. Choose a different name.';
-  }
-  if (reason === 'saved_view_limit') {
-    return `You already have ${SAVED_VIEW_LIMIT} views. Delete one you no longer use first.`;
-  }
-  if (reason === 'version_conflict') {
-    return 'This view was changed in another tab or window. Reload the page and try again.';
-  }
-  if (reason === 'saved_view_not_found') {
-    return 'This view no longer exists. Reload the page to see your views.';
-  }
-  return describeError(error, 'save the view');
-}
-
 /**
- * The leads inbox: a tab per lead type the site has and the archive, with the
- * search and compact Filters, View options and Saved views menus at the end
- * of that row; the active filters as chips under it while
- * there are any; and a table or (for one type) a board. Every choice but the search text (page state, #83) is in
- * the URL.
+ * The leads inbox: a tab per lead type, the archive, and a toolbar for search,
+ * filters and saved views. A table or (for one lead type) a board follows.
+ * The URL holds the view and filters. Search text stays in page state (#83).
  */
 /** Each site's one lead type (or none), as last seen this session: see `soleType`. */
 const soleTypeBySite = new Map<string, string | undefined>();
 
 export function LeadsInbox({ workspaceSlug }: { workspaceSlug: string }) {
-  const router = useRouter();
   const pathname = usePathname();
-  const searchParams = useSearchParams();
-  const urlKey = searchParams.toString();
-  const { workspaceId, accessToken, members } = useLeadWorkspace(workspaceSlug);
+  const workspace = useLeadWorkspace(workspaceSlug);
+  const { workspaceId, accessToken, members } = workspace;
   const properties = usePropertyModel(workspaceId);
   const catalog = properties.catalog;
-  const parsedQuery = useMemo(
-    () => parseInboxQuery(new URLSearchParams(urlKey), catalog),
-    [urlKey, catalog],
-  );
-  // Every parse builds new `where` and `cols` arrays; keep the old ones while
-  // their content is the same, so opening a panel does not reload the list.
-  const where = useStableValue(parsedQuery.where);
-  const columns = useStableValue(parsedQuery.columns);
-  // The search is page state, never in the address (#83). It starts from a
-  // search handed over by Ctrl/Cmd K, or from an old link's `?q=`, which the
-  // effect below takes out of the address.
-  const [searchTerm, setSearchTerm] = useState<string | undefined>(
-    () => peekLeadSearch() ?? legacySearchParam(searchParams),
-  );
-  useEffect(() => {
-    const opened = () => {
-      const term = takeLeadSearch();
-      if (term !== undefined) setSearchTerm(term.trim().slice(0, 100) || undefined);
-    };
-    opened();
-    window.addEventListener(LEAD_SEARCH_OPENED, opened);
-    return () => window.removeEventListener(LEAD_SEARCH_OPENED, opened);
-  }, []);
-  const query = useMemo<InboxQuery>(
-    () => ({ ...parsedQuery, where, columns, ...(searchTerm ? { q: searchTerm } : {}) }),
-    [parsedQuery, where, columns, searchTerm],
-  );
-  // A link naming a custom property can only be read once the site's
-  // catalogue is here; until then the list waits rather than load without it.
-  const catalogSettled = properties.model !== undefined || properties.error !== undefined;
-  const waitingForCatalog =
-    !catalogSettled &&
-    ['where', 'cols', 'columns', 'sort'].some((name) =>
-      (searchParams.get(name) ?? '').includes(CUSTOM_PROPERTY_KEY_PREFIX),
-    );
+  const { query, urlKey, catalogSettled, waitingForCatalog, setSearchTerm } =
+    useInboxQuery(properties);
 
   // Follow-ups count as due by the viewer's own today.
   const today = todayDay();
   const loadSummary = useMemo(
     () =>
       accessToken && workspaceId
-        ? () => getLeadsSummary(accessToken, workspaceId, { dueBy: today })
+        ? () => getLeadsSummary(accessToken, workspaceId, { dueBy: today, usedProperties: '1' })
         : undefined,
     [accessToken, workspaceId, today],
   );
@@ -250,28 +247,13 @@ export function LeadsInbox({ workspaceSlug }: { workspaceSlug: string }) {
   // The site's catalogue could not be read and there is no earlier copy:
   // only the built-in properties are understood.
   const catalogFailed = properties.error !== undefined && properties.model === undefined;
-  // The viewer's own saved views, once loaded (`undefined` until then).
-  const loadViews = useMemo(
-    () => (accessToken && workspaceId ? () => listSavedViews(accessToken, workspaceId) : undefined),
-    [accessToken, workspaceId],
-  );
-  const savedViews = useResource(loadViews);
-  const views = useMemo(() => savedViews.data?.views ?? [], [savedViews.data]);
-  const viewsRef = useRef<readonly SavedView[] | undefined>(undefined);
-  useEffect(() => {
-    viewsRef.current = savedViews.data?.views;
-  }, [savedViews.data]);
-  /** Keeps the list, and the copy `update` reads, in step with a change that just landed. */
-  function commitViews(next: readonly SavedView[]) {
-    viewsRef.current = next;
-    if (savedViews.data) savedViews.mutate((current) => ({ ...current, views: [...next] }));
-    else void savedViews.reload();
-  }
+  const { savedViews, views, viewsRef, saveView, saveViewAs, renameView, removeView } =
+    useInboxViews(accessToken, workspaceId, latestQuery, update);
 
   function openQuery(next: InboxQuery, search: string) {
     latestQuery.current = next;
     latestUrl.current = search.slice(1);
-    router.replace(`${pathname}${search}`, { scroll: false });
+    replaceAddress(`${pathname}${search}`);
   }
   function update(patch: Partial<InboxQuery>) {
     const base = latestQuery.current;
@@ -292,8 +274,21 @@ export function LeadsInbox({ workspaceSlug }: { workspaceSlug: string }) {
         : inboxSearch(next),
     );
   }
+  // Previous and Next in the panel follow the list on screen; a step onto
+  // another page of the table opens its lead once that page is here.
+  const [listing, setListing] = useState<LeadListing>();
+  const pendingStep = useRef<Extract<LeadStep, { kind: 'page' }> | undefined>(undefined);
+  function openStep(step: LeadStep) {
+    if (step.kind === 'lead') {
+      setPanelLead(step.leadId);
+      return;
+    }
+    pendingStep.current = step;
+    update({ page: step.page });
+  }
   /** Opens a lead in the side panel (`?lead=`), or closes it, leaving the list as it is. */
   function setPanelLead(lead: string | undefined) {
+    pendingStep.current = undefined;
     const next: InboxQuery = { ...latestQuery.current, lead };
     openQuery(
       next,
@@ -302,32 +297,32 @@ export function LeadsInbox({ workspaceSlug }: { workspaceSlug: string }) {
         : inboxSearch(next),
     );
   }
-  // Closing the panel hands focus back to the lead's row in the list, and
-  // asks for the list and the counts again when something was saved in the
-  // panel: an archive or a stage change moves the tab counts too.
+  /** Reads the lead the pointer rests on, so the panel opens filled in. */
+  function prefetchPanelLead(lead: string) {
+    if (accessToken && workspaceId && lead !== latestQuery.current.lead) {
+      prefetchStaffLead(accessToken, workspaceId, lead);
+    }
+  }
   const closedLead = useRef<string | undefined>(undefined);
-  const panelChanged = useRef(false);
   const [listVersion, setListVersion] = useState(0);
   const { reload: reloadSummary } = summary;
+  const refreshInbox = useCallback(() => {
+    setListVersion((version) => version + 1);
+    void reloadSummary();
+  }, [reloadSummary]);
+
   useEffect(() => {
     const saved = (event: Event) => {
-      if (!(event instanceof CustomEvent) || event.detail?.workspaceId !== workspaceId) return;
-      if (latestQuery.current.lead) panelChanged.current = true;
-      else {
-        setListVersion((version) => version + 1);
-        void reloadSummary();
+      if (event instanceof CustomEvent && event.detail?.workspaceId === workspaceId) {
+        refreshInbox();
       }
     };
     window.addEventListener(LEAD_WORK_SAVED, saved);
     return () => window.removeEventListener(LEAD_WORK_SAVED, saved);
-  }, [workspaceId, reloadSummary]);
+  }, [workspaceId, refreshInbox]);
+
   function closePanel() {
     closedLead.current = latestQuery.current.lead;
-    if (panelChanged.current) {
-      panelChanged.current = false;
-      setListVersion((current) => current + 1);
-      void summary.reload();
-    }
     setPanelLead(undefined);
   }
   const restorePanelFocus = useCallback(() => {
@@ -347,12 +342,22 @@ export function LeadsInbox({ workspaceSlug }: { workspaceSlug: string }) {
   /** What a switch to `nextType` keeps of the property filters, sort and columns. */
   function propertiesFor(nextType: string | undefined) {
     // Without the site's catalogue nothing can be judged; leave them as they are.
-    return catalogFailed ? {} : filterQueryForLeadType(latestQuery.current, nextType, catalog);
+    if (catalogFailed) return {};
+    const current = latestQuery.current;
+    // A tab without the chosen columns (the archive, a type that lacks them)
+    // must not lose them for the next one. A saved view keeps its own.
+    const columns =
+      current.columns ??
+      (workspaceId && catalogSettled && !current.view
+        ? openingTableColumns(workspaceId, workspaceSlug).columns
+        : undefined);
+    return filterQueryForLeadType({ ...current, columns }, nextType, catalog);
   }
 
-  // Three old addresses are rewritten, in one change so none undoes another:
-  // hidden table columns used to live in this browser and move into the URL
-  // (`?hide=`) the first time the site's inbox opens without one; links from
+  // An address that names no columns gets the viewer's last choice, else the
+  // site's default. Three old addresses are rewritten in the same change, so
+  // none undoes another: hidden table columns an older build kept in this
+  // browser move into the URL (`?hide=`) and the viewer's choice; links from
   // before Archive replaced Trash said `?trash=1`, which opens the archive
   // and is rewritten to `?archived=1`; and links from before #83 carried the
   // search (`?q=`), which is taken out of the address.
@@ -364,16 +369,14 @@ export function LeadsInbox({ workspaceSlug }: { workspaceSlug: string }) {
     // Once per site: the URL it reads is the one the inbox opened on.
     if (workspaceId && migratedFor.current !== workspaceId) {
       migratedFor.current = workspaceId;
-      const siteDefaults = takeSiteTableDefaults(workspaceId, workspaceSlug);
-      const hide = takeLegacyHiddenColumns(workspaceId) ?? siteDefaults?.hide;
-      if (hide && !params.has('hide')) {
+      const legacyHide = takeLegacyHiddenColumns(workspaceId);
+      const opening = openingTableColumns(workspaceId, workspaceSlug);
+      const hide = legacyHide ?? opening.hide;
+      if (legacyHide) rememberTableColumns(workspaceId, { ...opening, hide: legacyHide });
+      // A saved view's address says all it hides and adds, even when that is nothing.
+      if (!latestQuery.current.view && hide.length > 0 && !params.has('hide')) {
         params.set('hide', hide.join(','));
         latestQuery.current = { ...latestQuery.current, hide };
-        changed = true;
-      }
-      // The site's field columns (CanadaWide's City), unless the URL names its own.
-      if (siteDefaults?.cols && !params.has('cols') && !params.has('columns')) {
-        params.set('cols', siteDefaults.cols.join(','));
         changed = true;
       }
     }
@@ -398,8 +401,39 @@ export function LeadsInbox({ workspaceSlug }: { workspaceSlug: string }) {
     const rest = params.toString();
     const search = archivedFirst ? `?archived=1${rest ? `&${rest}` : ''}` : rest ? `?${rest}` : '';
     latestUrl.current = search.slice(1);
-    router.replace(`${pathname}${search}`, { scroll: false });
-  }, [urlKey, workspaceId, workspaceSlug, pathname, router]);
+    replaceAddress(`${pathname}${search}`);
+  }, [urlKey, workspaceId, workspaceSlug, pathname, setSearchTerm]);
+
+  // The property columns wait for the site's catalogue: the backend refuses a
+  // list that asks for one the site has hidden (City on a site without it).
+  const [columnsOpenedFor, setColumnsOpenedFor] = useState<string>();
+  const namesColumns = /(^|&)(cols|columns)=/.test(urlKey);
+  const openingColumns =
+    workspaceId &&
+    columnsOpenedFor !== workspaceId &&
+    !namesColumns &&
+    !query.view &&
+    !query.archived &&
+    query.layout === 'table'
+      ? openingTableColumns(workspaceId, workspaceSlug).columns
+      : [];
+  const columnsPending = openingColumns.length > 0 && !catalogSettled;
+  useEffect(() => {
+    if (!workspaceId || !catalogSettled || columnsOpenedFor === workspaceId) return;
+    setColumnsOpenedFor(workspaceId);
+    if (catalogFailed || openingColumns.length === 0) return;
+    const current = latestQuery.current;
+    const { columns } = filterQueryForLeadType(
+      { ...current, columns: openingColumns },
+      current.type,
+      catalog,
+    );
+    if (!columns) return;
+    const next = { ...current, columns };
+    openQuery(next, inboxSearch(next));
+    // Runs once per site, when its catalogue is here; the rest is read as it is then.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [workspaceId, catalogSettled, columnsOpenedFor]);
 
   // The search box answers as staff type, without a request per keystroke.
   // Always on screen: the most used control should not hide behind an icon.
@@ -434,84 +468,37 @@ export function LeadsInbox({ workspaceSlug }: { workspaceSlug: string }) {
   function openedState(view: SavedView) {
     return catalogReady ? appliedViewState(view.state, catalog) : view.state;
   }
+  /** The site's default table as a view, with the columns `leadType` has. */
+  function siteDefaultState(leadType?: string): SavedViewState {
+    const { hide, columns } = siteTableDefaults(workspaceSlug);
+    const allowed = new Set(catalog.filterable(leadType).map((entry) => entry.key));
+    return {
+      ...DEFAULT_LEAD_VIEW_STATE,
+      hiddenColumns: [...hide],
+      columns: columns.filter((key) => allowed.has(key)),
+    };
+  }
   function selectView(viewId: string | undefined) {
     const target = viewId ? viewsRef.current?.find((entry) => entry.id === viewId) : undefined;
     if (viewId && !target) return;
     // The search is not part of a view.
     setSearchText('');
     const next: InboxQuery = {
-      ...(target ? viewStateToInboxQuery(openedState(target), target.id) : allLeadsQuery()),
+      ...(target
+        ? viewStateToInboxQuery(openedState(target), target.id)
+        : allLeadsQuery(siteDefaultState())),
       // The lead open in the side panel stays open.
       lead: latestQuery.current.lead,
     };
     openQuery(next, inboxSearch(next));
   }
-  async function saveView(): Promise<string | undefined> {
-    const view = viewsRef.current?.find((entry) => entry.id === latestQuery.current.view);
-    if (!view || !accessToken || !workspaceId) return undefined;
-    try {
-      const result = await updateSavedView(accessToken, workspaceId, view.id, {
-        expectedVersion: view.version,
-        state: inboxQueryToViewState(latestQuery.current),
-      });
-      commitViews(
-        (viewsRef.current ?? []).map((entry) => (entry.id === view.id ? result.view : entry)),
-      );
-      return undefined;
-    } catch (error) {
-      return savedViewFailure(error);
-    }
-  }
-  async function saveViewAs(name: string): Promise<string | undefined> {
-    if (!accessToken || !workspaceId) return undefined;
-    try {
-      const result = await createSavedView(accessToken, workspaceId, {
-        object: 'lead',
-        name,
-        state: inboxQueryToViewState(latestQuery.current),
-      });
-      commitViews([...(viewsRef.current ?? []), result.view]);
-      update({ view: result.view.id });
-      return undefined;
-    } catch (error) {
-      return savedViewFailure(error);
-    }
-  }
-  async function renameView(view: SavedView, name: string): Promise<string | undefined> {
-    if (!accessToken || !workspaceId) return undefined;
-    try {
-      const result = await updateSavedView(accessToken, workspaceId, view.id, {
-        expectedVersion: view.version,
-        name,
-      });
-      commitViews(
-        (viewsRef.current ?? []).map((entry) => (entry.id === view.id ? result.view : entry)),
-      );
-      return undefined;
-    } catch (error) {
-      return savedViewFailure(error);
-    }
-  }
-  async function removeView(view: SavedView): Promise<string | undefined> {
-    if (!accessToken || !workspaceId) return undefined;
-    try {
-      await deleteSavedView(accessToken, workspaceId, view.id);
-      commitViews((viewsRef.current ?? []).filter((entry) => entry.id !== view.id));
-      // The filters stay as they are; only the link to the deleted view goes.
-      if (latestQuery.current.view === view.id) update({ view: undefined });
-      return undefined;
-    } catch (error) {
-      return savedViewFailure(error);
-    }
-  }
-
   const activeView = views.find((entry) => entry.id === query.view);
   const viewsPending = query.view !== undefined && savedViews.data === undefined;
   const dirty =
     catalogReady &&
     !viewsPending &&
     isViewDirty(
-      activeView ? appliedViewState(activeView.state, catalog) : DEFAULT_LEAD_VIEW_STATE,
+      activeView ? appliedViewState(activeView.state, catalog) : siteDefaultState(query.type),
       inboxQueryToViewState(query),
     );
 
@@ -527,15 +514,66 @@ export function LeadsInbox({ workspaceSlug }: { workspaceSlug: string }) {
             : totalActive
       : undefined;
 
-  const availableProperties = useMemo(() => catalog.filterable(query.type), [catalog, query.type]);
-  const [filterOpen, setFilterOpen] = useState(false);
-  const [selectedKey, setSelectedKey] = useState<string>(availableProperties[0]?.key ?? '');
-  const selectedProperty =
-    availableProperties.find((entry) => entry.key === selectedKey) ?? availableProperties[0];
-  const operators = useMemo(
-    () => (selectedProperty ? leadPropertyOperators(selectedProperty.kind) : []),
-    [selectedProperty],
+  const summaryTypes = summary.data?.types;
+  const siteProperties = useMemo(
+    () => sortedByLabel(catalog.filterable(query.type)),
+    [catalog, query.type],
   );
+  const availableProperties = useMemo(
+    () => offeredProperties(catalog, query.type, summaryTypes),
+    [catalog, query.type, summaryTypes],
+  );
+  // "All leads" offers every stage of the site's types, a shared one (New) once.
+  const stages = stagesOf(
+    query.type ? [query.type] : query.archived ? [] : tabTypes.map((entry) => entry.leadType),
+  );
+  const sources = offeredSources(query.type, summaryTypes);
+  // Stage, assignee, source and the received date are the lead's own, not form
+  // properties: staff look for them in the same list. Stage and assignee set
+  // the same filter as the menu's own controls.
+  const filterFields: FilterableLeadProperty[] = sortedByLabel([
+    ...availableProperties,
+    ...(query.layout === 'table' && stages.length > 0
+      ? [
+          {
+            key: STAGE_FIELD,
+            label: 'Stage',
+            kind: 'choice' as const,
+            options: stages.map((entry) => ({ value: entry.key, label: entry.label })),
+          },
+        ]
+      : []),
+    ...(sources.size > 0
+      ? [
+          {
+            key: SOURCE_FIELD,
+            label: 'Source',
+            kind: 'choice' as const,
+            options: sortedByLabel(
+              [...sources.keys()].map((name) => ({ value: name, label: name })),
+            ),
+          },
+        ]
+      : []),
+    { key: RECEIVED_FIELD, label: 'Received date', kind: 'date' as const },
+    {
+      key: ASSIGNEE_FIELD,
+      label: 'Assignee',
+      kind: 'choice' as const,
+      options: [
+        { value: 'me', label: 'Assigned to me' },
+        { value: 'none', label: 'Unassigned' },
+        ...members
+          .filter((member) => !member.isSelf)
+          .map((member) => ({ value: member.actorId, label: memberName(member) })),
+      ],
+    },
+  ]);
+  const [filterOpen, setFilterOpen] = useState(false);
+  const [selectedKey, setSelectedKey] = useState<string>(filterFields[0]?.key ?? '');
+  const selectedProperty =
+    filterFields.find((entry) => entry.key === selectedKey) ?? filterFields[0];
+  const operators = selectedProperty ? filterOperators(selectedProperty) : [];
   const [selectedOp, setSelectedOp] = useState<LeadPropertyOperator>(operators[0] ?? 'eq');
   const [draftValue, setDraftValue] = useState<string>(() =>
     defaultDraftValueFor(selectedProperty),
@@ -543,23 +581,23 @@ export function LeadsInbox({ workspaceSlug }: { workspaceSlug: string }) {
   const [draftMulti, setDraftMulti] = useState<string[]>([]);
 
   useEffect(() => {
-    const nextProp =
-      availableProperties.find((entry) => entry.key === selectedKey) ?? availableProperties[0];
+    const nextProp = filterFields.find((entry) => entry.key === selectedKey) ?? filterFields[0];
     if (!nextProp) return;
     if (nextProp.key !== selectedKey) setSelectedKey(nextProp.key);
-    const nextOps = leadPropertyOperators(nextProp.kind);
+    const nextOps = filterOperators(nextProp);
     if (!nextOps.includes(selectedOp)) setSelectedOp(nextOps[0] ?? 'eq');
     setDraftValue(defaultDraftValueFor(nextProp));
     setDraftMulti(defaultDraftMultiFor(nextProp));
-    // Reset draft controls when the active lead type changes.
+    // Reset draft controls when the active lead type changes, or when the
+    // property they were for is no longer offered.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query.type]);
+  }, [query.type, selectedProperty?.key]);
 
   function onSelectProperty(nextKey: string) {
     setSelectedKey(nextKey);
-    const nextProp = availableProperties.find((entry) => entry.key === nextKey);
+    const nextProp = filterFields.find((entry) => entry.key === nextKey);
     if (!nextProp) return;
-    const nextOps = leadPropertyOperators(nextProp.kind);
+    const nextOps = filterOperators(nextProp);
     setSelectedOp(nextOps[0] ?? 'eq');
     setDraftValue(defaultDraftValueFor(nextProp));
     setDraftMulti(defaultDraftMultiFor(nextProp));
@@ -568,8 +606,27 @@ export function LeadsInbox({ workspaceSlug }: { workspaceSlug: string }) {
   function onSubmitFilter(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!selectedProperty) return;
+    if (selectedProperty.key === STAGE_FIELD || selectedProperty.key === ASSIGNEE_FIELD) {
+      if (!draftValue) return;
+      update(
+        selectedProperty.key === STAGE_FIELD ? { stage: draftValue } : { assignee: draftValue },
+      );
+      setFilterOpen(false);
+      return;
+    }
     let candidate: LeadPropertyFilter;
-    if (selectedOp === 'empty' || selectedOp === 'notEmpty') {
+    if (selectedProperty.key === SOURCE_FIELD) {
+      const names = selectedOp === 'in' ? draftMulti : [draftValue];
+      candidate = {
+        key: SOURCE_FIELD,
+        op: 'in',
+        value: names.flatMap((name) => sources.get(name) ?? []),
+      };
+    } else if (selectedProperty.key === RECEIVED_FIELD) {
+      const start = localDayStart(draftValue);
+      if (!start) return;
+      candidate = { key: RECEIVED_FIELD, op: selectedOp, value: start };
+    } else if (selectedOp === 'empty' || selectedOp === 'notEmpty') {
       candidate = { key: selectedProperty.key, op: selectedOp };
     } else if (selectedProperty.kind === 'yesNo') {
       candidate = { key: selectedProperty.key, op: selectedOp, value: draftValue !== 'false' };
@@ -606,7 +663,7 @@ export function LeadsInbox({ workspaceSlug }: { workspaceSlug: string }) {
     } else {
       candidate = { key: selectedProperty.key, op: selectedOp, value: draftValue.trim() };
     }
-    if (!isValidLeadPropertyFilter(candidate, query.type, catalog)) return;
+    if (!isValidLeadListFilter(candidate, query.type, catalog)) return;
     const current = latestQuery.current.where ?? [];
     if (current.length >= 10) return;
     const next = [...current, candidate];
@@ -632,6 +689,12 @@ export function LeadsInbox({ workspaceSlug }: { workspaceSlug: string }) {
     });
   }
 
+  /** Keeps a change to the columns for the next visit; one made on a saved view is that view's. */
+  function rememberColumns(change: (choice: TableColumnChoice) => TableColumnChoice) {
+    if (!workspaceId || latestQuery.current.view) return;
+    rememberTableColumns(workspaceId, change(openingTableColumns(workspaceId, workspaceSlug)));
+  }
+
   function togglePropertyColumn(key: string) {
     const current = latestQuery.current.columns ?? [];
     const next = current.includes(key)
@@ -639,17 +702,22 @@ export function LeadsInbox({ workspaceSlug }: { workspaceSlug: string }) {
       : current.length < 6
         ? [...current, key]
         : current;
+    rememberColumns((choice) => ({
+      ...choice,
+      columns: next.includes(key)
+        ? [...choice.columns.filter((item) => item !== key), key].slice(-6)
+        : choice.columns.filter((item) => item !== key),
+    }));
     update({ columns: next.length > 0 ? next : undefined });
   }
 
   function toggleTableColumn(key: LeadTableColumn) {
     const current = latestQuery.current.hide;
-    update({
-      hide: current.includes(key) ? current.filter((item) => item !== key) : [...current, key],
-    });
+    const hide = current.includes(key) ? current.filter((item) => item !== key) : [...current, key];
+    rememberColumns((choice) => ({ ...choice, hide }));
+    update({ hide });
   }
 
-  const stages = query.type ? (leadTypeEntry(query.type)?.stages ?? []) : [];
   const boardType = query.type ?? tabTypes[0]?.leadType;
   const activeBoardType = query.type ?? boardType ?? '';
 
@@ -682,9 +750,15 @@ export function LeadsInbox({ workspaceSlug }: { workspaceSlug: string }) {
   const needsFilterValue = selectedOp !== 'empty' && selectedOp !== 'notEmpty';
   const canSort = canUseProperties && !onBoard;
   const sort = splitSort(query.sort);
+  /** The offered properties plus any the open view already uses, so it can still be changed or cleared. */
+  const offeredWith = (inUse: readonly (string | undefined)[]) =>
+    siteProperties.filter(
+      (prop) =>
+        inUse.includes(prop.key) || availableProperties.some((entry) => entry.key === prop.key),
+    );
   const sortFields = [
     ...SORT_FIELDS,
-    ...availableProperties.map((prop) => ({
+    ...offeredWith([sort.field?.replace(/^prop\./, '')]).map((prop) => ({
       field: `prop.${prop.key}`,
       label: prop.label,
       first: 'asc' as const,
@@ -753,11 +827,12 @@ export function LeadsInbox({ workspaceSlug }: { workspaceSlug: string }) {
   function clearAppliedFilters() {
     update({ where: undefined, stage: undefined, assignee: undefined, due: false });
   }
+  const defaultTable = siteDefaultState(query.type);
   const viewChanged =
     query.layout === 'board' ||
     Boolean(query.sort) ||
-    query.hide.length > 0 ||
-    selectedColumns.length > 0;
+    !sameColumnSet(query.hide, defaultTable.hiddenColumns) ||
+    (!query.archived && !sameColumnSet(selectedColumns, defaultTable.columns));
 
   const filterMenu = (
     <Popover open={filterOpen} onOpenChange={setFilterOpen}>
@@ -864,7 +939,7 @@ export function LeadsInbox({ workspaceSlug }: { workspaceSlug: string }) {
           </button>
         ) : null}
 
-        {canUseProperties && availableProperties.length > 0 && selectedProperty ? (
+        {canUseProperties && selectedProperty ? (
           <div className="space-y-3 border-t pt-3">
             <h3 className="text-xs font-medium text-muted-foreground">Property filter</h3>
             <form aria-label="Add filter" onSubmit={onSubmitFilter} className="flex flex-col gap-3">
@@ -875,7 +950,7 @@ export function LeadsInbox({ workspaceSlug }: { workspaceSlug: string }) {
                   value={selectedProperty.key}
                   onChange={(event) => onSelectProperty(event.target.value)}
                 >
-                  {availableProperties.map((prop) => (
+                  {filterFields.map((prop) => (
                     <option key={prop.key} value={prop.key}>
                       {prop.label}
                     </option>
@@ -1029,6 +1104,38 @@ export function LeadsInbox({ workspaceSlug }: { workspaceSlug: string }) {
     </Popover>
   );
 
+  const layoutSwitch = (
+    <SegmentedControl<'table' | 'board'>
+      aria-label="Layout"
+      variant="tray"
+      value={onBoard ? 'board' : 'table'}
+      onChange={(layout) =>
+        update(
+          layout === 'table'
+            ? { layout }
+            : {
+                layout,
+                type: boardType,
+                stage: undefined,
+                archived: false,
+                due: false,
+                ...(boardType ? propertiesFor(boardType) : {}),
+              },
+        )
+      }
+      options={[
+        { value: 'table', label: 'Table', icon: <TableIcon /> },
+        {
+          value: 'board',
+          label: 'Board',
+          icon: <KanbanSquareIcon />,
+          disabled: !boardType || query.archived,
+          ...(query.archived ? { title: 'The archive has no board' } : {}),
+        },
+      ]}
+    />
+  );
+
   const viewMenu = (
     <Popover>
       <PopoverTrigger asChild>
@@ -1042,7 +1149,7 @@ export function LeadsInbox({ workspaceSlug }: { workspaceSlug: string }) {
         >
           <SlidersHorizontalIcon aria-hidden="true" className={TOOLBAR_ICON} />
           <span aria-hidden="true" className={TOOLBAR_LABEL}>
-            View
+            Display
           </span>
         </Button>
       </PopoverTrigger>
@@ -1052,45 +1159,6 @@ export function LeadsInbox({ workspaceSlug }: { workspaceSlug: string }) {
         className="max-h-[70svh] w-80 max-w-[calc(100vw-2rem)] space-y-4 overflow-y-auto rounded-xl p-3"
       >
         <h2 className="sr-only">View options</h2>
-        <div
-          role="group"
-          aria-label="Layout"
-          className="flex w-full rounded-full border bg-muted/40 p-1 text-sm"
-        >
-          <button
-            type="button"
-            aria-pressed={query.layout === 'table'}
-            onClick={() => update({ layout: 'table' })}
-            className={cn(
-              'inline-flex flex-1 items-center justify-center gap-1.5 rounded-full px-2.5 py-1',
-              query.layout === 'table' ? 'bg-muted text-foreground' : 'text-muted-foreground',
-            )}
-          >
-            <TableIcon className="size-4" aria-hidden="true" /> Table
-          </button>
-          <button
-            type="button"
-            aria-pressed={query.layout === 'board'}
-            disabled={!boardType || query.archived}
-            title={query.archived ? 'The archive has no board' : undefined}
-            onClick={() =>
-              update({
-                layout: 'board',
-                type: boardType,
-                stage: undefined,
-                archived: false,
-                due: false,
-                ...(boardType ? propertiesFor(boardType) : {}),
-              })
-            }
-            className={cn(
-              'inline-flex flex-1 items-center justify-center gap-1.5 rounded-full px-2.5 py-1 disabled:opacity-50',
-              query.layout === 'board' ? 'bg-muted text-foreground' : 'text-muted-foreground',
-            )}
-          >
-            <KanbanSquareIcon className="size-4" aria-hidden="true" /> Board
-          </button>
-        </div>
         {canSort ? (
           <div className="space-y-2">
             <label className="grid grid-cols-[5rem_minmax(0,1fr)] items-center gap-3 text-xs">
@@ -1196,13 +1264,13 @@ export function LeadsInbox({ workspaceSlug }: { workspaceSlug: string }) {
                 ))}
               </div>
             </div>
-            {canUseProperties && availableProperties.length > 0 ? (
+            {canUseProperties && offeredWith(selectedColumns).length > 0 ? (
               <div className="space-y-2 border-t pt-3">
                 <h3 className="text-xs font-medium text-muted-foreground">
                   Property columns (up to 6)
                 </h3>
                 <div className="flex flex-wrap gap-1.5">
-                  {availableProperties.map((prop) => {
+                  {offeredWith(selectedColumns).map((prop) => {
                     const checked = selectedColumns.includes(prop.key);
                     return (
                       <CheckRow
@@ -1229,7 +1297,13 @@ export function LeadsInbox({ workspaceSlug }: { workspaceSlug: string }) {
           <div className="border-t pt-2">
             <MenuItem
               onClick={() => {
-                update({ layout: 'table', sort: undefined, columns: undefined, hide: [] });
+                if (workspaceId && !query.view) rememberTableColumns(workspaceId, undefined);
+                update({
+                  layout: 'table',
+                  sort: undefined,
+                  columns: defaultTable.columns,
+                  hide: defaultTable.hiddenColumns,
+                });
                 setDensity('comfortable');
                 setBoardOrder([]);
                 setBoardCollapsed([]);
@@ -1248,9 +1322,10 @@ export function LeadsInbox({ workspaceSlug }: { workspaceSlug: string }) {
 
   // Export: the ticked leads, or every lead matching the filters as the list reads them.
   const canExport = access?.export === true;
-  // Archive (or, in the Archive tab, restore) the ticked leads, for whoever manages leads.
-  const canManage = access?.manage === true;
-  const canSelect = canExport || canManage;
+  // Archive (or, in the Archive tab, restore) the ticked leads, for the owner and managers.
+  // An older backend does not say; there, whoever manages leads may.
+  const canArchive = (access?.archive ?? access?.manage) === true;
+  const canSelect = canExport || canArchive;
   const [selection, setSelection] = useState<LeadSelection>(NO_LEAD_SELECTION);
   const [exportOpen, setExportOpen] = useState(false);
   const [tableTotal, setTableTotal] = useState<number>();
@@ -1333,9 +1408,30 @@ export function LeadsInbox({ workspaceSlug }: { workspaceSlug: string }) {
     () => (selection.allMatching ? [] : [...selection.selected]),
     [selection],
   );
-  const onTableLoaded = useCallback((info: { total: number; rowIds: readonly string[] }) => {
+  function onTableLoaded(info: {
+    total: number;
+    rowIds: readonly string[];
+    page: number;
+    pageSize: number;
+  }) {
     setTableTotal(info.total);
     setPageRowIds(info.rowIds);
+    setListing({
+      layout: 'table',
+      ids: info.rowIds,
+      offset: (info.page - 1) * info.pageSize,
+      total: info.total,
+      page: info.page,
+      pages: Math.max(1, Math.ceil(info.total / info.pageSize)),
+    });
+    const step = pendingStep.current;
+    if (!step || step.page !== info.page) return;
+    pendingStep.current = undefined;
+    const lead = step.edge === 'first' ? info.rowIds[0] : info.rowIds.at(-1);
+    if (lead && latestQuery.current.lead) setPanelLead(lead);
+  }
+  const onBoardLoaded = useCallback((ids: readonly string[]) => {
+    setListing({ layout: 'board', ids, offset: 0, total: ids.length, page: 1, pages: 1 });
   }, []);
   const tickedCount = selection.allMatching ? (tableTotal ?? 0) : selection.selected.size;
   const pageAllTicked =
@@ -1381,20 +1477,20 @@ export function LeadsInbox({ workspaceSlug }: { workspaceSlug: string }) {
     } finally {
       setArchiving(false);
       setSelection(NO_LEAD_SELECTION);
-      setListVersion((version) => version + 1);
-      void summary.reload();
+      refreshInbox();
     }
   }
-  // With nothing ticked: the round export icon. Ticking a row grows it in place into
-  // the selection's actions, so the table below never moves.
-  const exportButton =
+  const selectedActions =
     canSelect && tickedCount > 0 && !onBoard ? (
       <div
         role="group"
         aria-label="Selected leads"
-        className="flex h-8 shrink-0 items-center gap-0.5 rounded-full border bg-background pr-1 pl-3 text-xs shadow-xs"
+        className="sticky top-0 z-20 flex min-h-10 flex-wrap items-center gap-1 rounded-lg border border-primary/20 bg-card px-2.5 py-1 text-[13px] shadow-xs"
       >
-        <span className="mr-1 font-medium whitespace-nowrap tabular-nums" aria-live="polite">
+        <span
+          className="mr-auto pr-1 font-medium whitespace-nowrap tabular-nums"
+          aria-live="polite"
+        >
           {selection.allMatching
             ? `All ${countFormat.format(tickedCount)}`
             : `${countFormat.format(tickedCount)} selected`}
@@ -1402,7 +1498,7 @@ export function LeadsInbox({ workspaceSlug }: { workspaceSlug: string }) {
         {canTakeAllMatching ? (
           <button
             type="button"
-            className="h-6 rounded-full px-2 whitespace-nowrap text-primary outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
+            className="h-7 rounded-md px-2 whitespace-nowrap text-primary outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
             onClick={() => setSelection({ selected: new Set(), allMatching: true })}
           >
             Select all {countFormat.format(tableTotal ?? 0)}
@@ -1413,18 +1509,18 @@ export function LeadsInbox({ workspaceSlug }: { workspaceSlug: string }) {
             type="button"
             variant="ghost"
             size="sm"
-            className="h-6 gap-1 rounded-full px-2 text-xs"
+            className="h-7 gap-1 rounded-md px-2 text-xs"
             onClick={() => setExportOpen(true)}
           >
             <DownloadIcon aria-hidden="true" className="size-3.5" /> Export
           </Button>
         ) : null}
-        {canManage ? (
+        {canArchive ? (
           <Button
             type="button"
             variant="ghost"
             size="sm"
-            className="h-6 gap-1 rounded-full px-2 text-xs"
+            className="h-7 gap-1 rounded-md px-2 text-xs"
             disabled={selection.allMatching}
             title={
               selection.allMatching
@@ -1445,177 +1541,216 @@ export function LeadsInbox({ workspaceSlug }: { workspaceSlug: string }) {
           type="button"
           aria-label="Clear selection"
           title="Clear selection"
-          className="grid size-6 place-items-center rounded-full text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+          className="grid size-7 place-items-center rounded-md text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
           onClick={() => setSelection(NO_LEAD_SELECTION)}
         >
           <XIcon aria-hidden="true" className="size-3.5" />
         </button>
       </div>
-    ) : canExport ? (
-      <Button
-        type="button"
-        variant="outline"
-        size="icon"
-        aria-label="Export"
-        title="Export to Excel"
-        className={TOOLBAR_BUTTON}
-        onClick={() => setExportOpen(true)}
-      >
-        <DownloadIcon aria-hidden="true" className={TOOLBAR_ICON} />
-        <span aria-hidden="true" className={TOOLBAR_LABEL}>
-          Export
-        </span>
-      </Button>
     ) : null;
 
+  const exportButton = canExport ? (
+    <Button
+      type="button"
+      variant="outline"
+      size="icon"
+      aria-label="Export"
+      title="Export to Excel"
+      className={TOOLBAR_BUTTON}
+      onClick={() => setExportOpen(true)}
+    >
+      <DownloadIcon aria-hidden="true" className={TOOLBAR_ICON} />
+      <span aria-hidden="true" className={TOOLBAR_LABEL}>
+        Export
+      </span>
+    </Button>
+  ) : null;
+
+  function moveTypeTab(event: KeyboardEvent<HTMLDivElement>) {
+    const tabs = Array.from(
+      event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]'),
+    );
+    const current = tabs.findIndex((tab) => tab === event.target);
+    if (current < 0) return;
+    const direction = event.key === 'ArrowLeft' ? -1 : event.key === 'ArrowRight' ? 1 : 0;
+    const next =
+      event.key === 'Home'
+        ? 0
+        : event.key === 'End'
+          ? tabs.length - 1
+          : direction
+            ? (current + direction + tabs.length) % tabs.length
+            : -1;
+    if (next < 0) return;
+    event.preventDefault();
+    tabs[next]?.focus();
+    tabs[next]?.click();
+  }
+
+  const panelOpen = query.lead !== undefined;
+  const steps = leadSteps(
+    listing?.layout === (onBoard ? 'board' : 'table') ? listing : undefined,
+    query.lead,
+  );
   return (
-    <div className="flex flex-col gap-4">
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-2 lg:flex-nowrap">
-        <div
-          role="tablist"
-          aria-label="Lead types"
-          className="flex w-full min-w-0 overflow-x-auto overflow-y-hidden lg:w-auto lg:flex-1"
-        >
-          {decidingType ? (
-            <Skeleton aria-hidden="true" className="my-1 h-8 w-28" />
-          ) : soleType ? null : (
-            <TabButton
-              active={!query.type && !query.archived}
-              onClick={() =>
-                update({
-                  type: undefined,
-                  archived: false,
-                  stage: undefined,
-                  layout: 'table',
-                  ...propertiesFor(undefined),
-                })
-              }
-            >
-              All leads <Count value={summary.data ? totalActive : undefined} />
-            </TabButton>
-          )}
-          {tabTypes.map((entry) => (
-            <TabButton
-              key={entry.leadType}
-              active={query.type === entry.leadType}
-              onClick={() =>
-                update({
-                  type: entry.leadType,
-                  archived: false,
-                  stage: undefined,
-                  ...propertiesFor(entry.leadType),
-                })
-              }
-            >
-              {leadTypeLabel(entry.leadType)} <Count value={entry.total} />
-            </TabButton>
-          ))}
-          {(summary.data?.archived ?? 0) > 0 || query.archived ? (
-            <TabButton
-              active={query.archived}
-              onClick={() =>
-                update({
-                  archived: true,
-                  type: undefined,
-                  stage: undefined,
-                  where: undefined,
-                  sort: undefined,
-                  columns: undefined,
-                  layout: 'table',
-                })
-              }
-            >
-              <ArchiveIcon className="size-3.5" aria-hidden="true" /> Archive{' '}
-              <Count value={summary.data?.archived} />
-            </TabButton>
-          ) : null}
-        </div>
-        <div className="ml-auto flex w-full min-w-0 items-center gap-2 pb-2 lg:w-auto lg:shrink-0 lg:pb-0">
-          <label className="relative min-w-0 flex-1 lg:w-64 lg:flex-none">
-            <span className="sr-only">Search leads</span>
-            <SearchIcon
-              aria-hidden="true"
-              className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground"
+    <div className={cn('flex min-w-0 items-start', !onBoard && 'crm-leads-table-layout')}>
+      <div className="flex min-w-0 flex-1 flex-col gap-3">
+        <div className="flex min-w-0 flex-col gap-2.5">
+          <div
+            role="tablist"
+            aria-label="Lead types"
+            onKeyDown={moveTypeTab}
+            className="flex w-full min-w-0 overflow-x-auto overflow-y-hidden border-b empty:hidden"
+          >
+            {decidingType ? (
+              <Skeleton aria-hidden="true" className="my-1 h-8 w-28" />
+            ) : soleType ? null : (
+              <TabButton
+                active={!query.type && !query.archived}
+                onClick={() =>
+                  update({
+                    type: undefined,
+                    archived: false,
+                    stage: undefined,
+                    layout: 'table',
+                    ...propertiesFor(undefined),
+                  })
+                }
+              >
+                All leads <Count value={summary.data ? totalActive : undefined} />
+              </TabButton>
+            )}
+            {tabTypes.map((entry) => (
+              <TabButton
+                key={entry.leadType}
+                active={query.type === entry.leadType}
+                onClick={() =>
+                  update({
+                    type: entry.leadType,
+                    archived: false,
+                    stage: undefined,
+                    ...propertiesFor(entry.leadType),
+                  })
+                }
+              >
+                {leadTypeLabel(entry.leadType)} <Count value={entry.total} />
+              </TabButton>
+            ))}
+            {(summary.data?.archived ?? 0) > 0 || query.archived ? (
+              <TabButton
+                active={query.archived}
+                onClick={() =>
+                  update({
+                    archived: true,
+                    lead: undefined,
+                    type: undefined,
+                    stage: undefined,
+                    where: undefined,
+                    sort: undefined,
+                    columns: undefined,
+                    layout: 'table',
+                  })
+                }
+              >
+                <ArchiveIcon className="size-3.5" aria-hidden="true" /> Archive{' '}
+                <Count value={summary.data?.archived} />
+              </TabButton>
+            ) : null}
+          </div>
+          {/* Keep the toolbar mounted so opening a record preserves the search. */}
+          <div
+            data-slot="inbox-toolbar"
+            className={cn(
+              'flex w-full min-w-0 flex-wrap items-center gap-1.5 sm:gap-2',
+              onBoard && panelOpen && 'md:hidden',
+            )}
+          >
+            <label className="relative min-w-0 flex-[1_1_12rem] sm:max-w-72">
+              <span className="sr-only">Search leads</span>
+              <SearchIcon
+                aria-hidden="true"
+                className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground"
+              />
+              <Input
+                type="search"
+                value={searchText}
+                onChange={(event) => setSearchText(event.target.value)}
+                placeholder={
+                  access && !access.contacts
+                    ? 'Search needs contact access'
+                    : 'Search name, email, phone…'
+                }
+                disabled={access ? !access.contacts : false}
+                className="h-8 pl-8 text-base sm:text-[13px]"
+                maxLength={100}
+              />
+            </label>
+            {layoutSwitch}
+            {filterMenu}
+            {viewMenu}
+            {selectedActions ? null : exportButton}
+            <SavedViewSwitcher
+              compact
+              views={views}
+              activeViewId={activeView?.id}
+              dirty={dirty}
+              total={viewTotal}
+              onSelect={selectView}
+              onSave={saveView}
+              onSaveAs={saveViewAs}
+              onRename={renameView}
+              onDelete={removeView}
             />
-            <Input
-              type="search"
-              value={searchText}
-              onChange={(event) => setSearchText(event.target.value)}
-              placeholder={
-                access && !access.contacts
-                  ? 'Search needs contact access'
-                  : 'Search name, email, phone…'
-              }
-              disabled={access ? !access.contacts : false}
-              className="pl-8"
-              maxLength={100}
-            />
-          </label>
-          {filterMenu}
-          {viewMenu}
-          {exportButton}
-          <SavedViewSwitcher
-            compact
-            views={views}
-            activeViewId={activeView?.id}
-            dirty={dirty}
-            total={viewTotal}
-            onSelect={selectView}
-            onSave={saveView}
-            onSaveAs={saveViewAs}
-            onRename={renameView}
-            onDelete={removeView}
-          />
+          </div>
         </div>
-      </div>
 
-      {appliedFilters.length > 0 ? (
-        <div
-          role="region"
-          aria-label="Active filters"
-          className="flex flex-wrap items-center gap-2"
-        >
-          {appliedFilters.map((filter) => (
-            <ActiveFilterChip
-              key={filter.key}
-              label={filter.label}
-              value={filter.value}
-              onRemove={filter.remove}
-            />
-          ))}
-          {appliedFilters.length > 1 ? (
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              onClick={clearAppliedFilters}
-              className="h-7 px-2 text-xs"
-            >
-              Clear all
-            </Button>
-          ) : null}
-        </div>
-      ) : null}
+        {appliedFilters.length > 0 ? (
+          <div
+            role="region"
+            aria-label="Active filters"
+            className="flex flex-wrap items-center gap-2"
+          >
+            {appliedFilters.map((filter) => (
+              <ActiveFilterChip
+                key={filter.key}
+                label={filter.label}
+                value={filter.value}
+                onRemove={filter.remove}
+              />
+            ))}
+            {appliedFilters.length > 1 ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={clearAppliedFilters}
+                className="h-7 px-2 text-xs"
+              >
+                Clear all
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
 
-      {summary.error ? (
-        <p role="alert" className="text-sm text-muted-foreground">
-          {describeError(summary.failure, 'load the lead counts')}
-        </p>
-      ) : null}
-      {savedViews.error ? (
-        <p role="alert" className="text-sm text-muted-foreground">
-          {describeError(savedViews.failure, 'load your saved views')}
-        </p>
-      ) : null}
-      {catalogFailed ? (
-        <p role="alert" className="text-sm text-muted-foreground">
-          {describeError(properties.failure ?? properties.error, "load the site's properties")}{' '}
-          Showing the built-in properties for now.
-        </p>
-      ) : null}
+        {summary.error ? (
+          <p role="alert" className="text-sm text-muted-foreground">
+            {describeError(summary.failure, 'load the lead counts')}
+          </p>
+        ) : null}
+        {savedViews.error ? (
+          <p role="alert" className="text-sm text-muted-foreground">
+            {describeError(savedViews.failure, 'load your saved views')}
+          </p>
+        ) : null}
+        {catalogFailed ? (
+          <p role="alert" className="text-sm text-muted-foreground">
+            {describeError(properties.failure ?? properties.error, "load the site's properties")}{' '}
+            Showing the built-in properties for now.
+          </p>
+        ) : null}
 
-      <div className="flex min-w-0 items-start">
-        <div data-slot="lead-list" className="min-w-0 flex-1">
+        {selectedActions}
+        <div data-slot="lead-list" className="min-w-0">
           {!accessToken || !workspaceId ? null : decidingType ? (
             <div role="status" aria-busy="true" aria-label="Loading leads…">
               <span className="sr-only">Loading leads…</span>
@@ -1623,8 +1758,7 @@ export function LeadsInbox({ workspaceSlug }: { workspaceSlug: string }) {
             </div>
           ) : onBoard && query.type ? (
             <LeadsBoard
-              // The board loads once per mount; a new key asks again.
-              key={listVersion}
+              reloadToken={listVersion}
               workspaceSlug={workspaceSlug}
               workspaceId={workspaceId}
               accessToken={accessToken}
@@ -1632,10 +1766,17 @@ export function LeadsInbox({ workspaceSlug }: { workspaceSlug: string }) {
               query={{ ...query, type: query.type }}
               waiting={waitingForCatalog}
               onReady={restorePanelFocus}
+              onLoaded={onBoardLoaded}
+              stageTable={{
+                href: (stage) =>
+                  `${pathname}${inboxSearch({ ...query, stage, layout: 'table', page: 1, lead: undefined })}`,
+                onOpen: (stage) => update({ stage, layout: 'table', lead: undefined }),
+              }}
               panel={{
                 openId: query.lead,
                 href: (leadId) => `${pathname}${inboxSearch({ ...query, lead: leadId })}`,
                 onOpen: setPanelLead,
+                onHover: prefetchPanelLead,
               }}
             />
           ) : (
@@ -1646,7 +1787,7 @@ export function LeadsInbox({ workspaceSlug }: { workspaceSlug: string }) {
               members={members}
               query={query}
               catalog={catalog}
-              waiting={waitingForCatalog}
+              waiting={waitingForCatalog || columnsPending}
               canUseProperties={canUseProperties}
               onPage={(page) => update({ page })}
               onSort={(next) => update({ sort: next })}
@@ -1661,53 +1802,50 @@ export function LeadsInbox({ workspaceSlug }: { workspaceSlug: string }) {
                 openId: query.lead,
                 href: (leadId) => `${pathname}${inboxSearch({ ...query, lead: leadId })}`,
                 onOpen: setPanelLead,
+                onHover: prefetchPanelLead,
               }}
             />
           )}
         </div>
-        {/* Beside the list the panel stays in view while the list scrolls; a phone gets a
-            sheet. The window scrolls (the top bar scrolls away with it), so once the panel
-            sticks at the page's 1.5rem padding its height leaves that much above and below. */}
-        <div
-          className={cn(
-            'sticky top-6 flex self-start overflow-hidden',
-            query.lead !== undefined && 'md:h-[calc(100dvh-3rem)]',
-          )}
-        >
-          <SidePanel
-            recordKey={query.lead ?? workspaceSlug}
-            padded={false}
-            open={query.lead !== undefined}
-            // A stable title: the panel keeps focus while one lead replaces another.
-            title="Lead"
-            onClose={closePanel}
-            actions={
-              query.lead ? (
-                <Link
-                  href={`/w/${workspaceSlug}/leads/${query.lead}`}
-                  className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12px] text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-                >
-                  <ExternalLinkIcon aria-hidden="true" className="size-3.5" />
-                  Open full page
-                </Link>
-              ) : undefined
-            }
-          >
-            {query.lead ? (
-              <LeadRecord
-                key={query.lead}
-                workspaceSlug={workspaceSlug}
-                leadId={query.lead}
-                variant="panel"
-                onChange={() => {
-                  panelChanged.current = true;
-                }}
-              />
-            ) : null}
-          </SidePanel>
-        </div>
       </div>
-      {canManage ? (
+      {/* On a computer the panel is docked: from under the top bar to the bottom of the
+          window, fixed while the list scrolls. A phone gets a sheet. */}
+      <SidePanel
+        docked
+        recordKey={query.lead ?? workspaceSlug}
+        padded={false}
+        open={panelOpen}
+        // A stable title: the panel keeps focus while one lead replaces another.
+        title="Lead"
+        onClose={closePanel}
+        actions={
+          query.lead ? (
+            <>
+              <LeadStepButtons steps={steps} onStep={openStep} onHover={prefetchPanelLead} />
+              <Link
+                href={`/w/${workspaceSlug}/leads/${query.lead}`}
+                className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12px] text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <ExternalLinkIcon aria-hidden="true" className="size-3.5" />
+                Open full page
+              </Link>
+            </>
+          ) : undefined
+        }
+      >
+        {query.lead ? (
+          <LeadRecordContent
+            key={query.lead}
+            workspace={workspace}
+            properties={properties}
+            workspaceSlug={workspaceSlug}
+            leadId={query.lead}
+            variant="panel"
+            onChange={refreshInbox}
+          />
+        ) : null}
+      </SidePanel>
+      {canArchive ? (
         <Dialog open={archiveOpen} onOpenChange={(open) => !archiving && setArchiveOpen(open)}>
           <DialogContent className="sm:max-w-md">
             <DialogHeader>

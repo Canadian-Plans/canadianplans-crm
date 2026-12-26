@@ -22,17 +22,21 @@ import {
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuLabel,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@canadian-plans/ui';
 import {
+  CheckIcon,
   ChevronDownIcon,
   ChevronsLeftIcon,
   ChevronsRightIcon,
   CopyIcon,
   ExternalLinkIcon,
   MoreHorizontalIcon,
+  InboxIcon,
   PanelRightOpenIcon,
   UserPlusIcon,
+  UserRoundIcon,
 } from 'lucide-react';
 
 import { getStaffLeads, updateStaffLead } from '../../lib/api';
@@ -45,7 +49,7 @@ import {
   dayLabel,
   dueLabel,
   dueTone,
-  relativeTime,
+  recentOrDate,
   todayDay,
 } from '../../lib/dates';
 import { assigneeName, memberName } from '../../lib/people';
@@ -60,6 +64,7 @@ import {
   type TableDensity,
 } from './view-preferences';
 import { TableRowsSkeleton } from '../crm/loading-skeleton';
+import { EmptyState } from '../affect/empty-state-clean';
 import {
   CountdownLabel,
   leadDisplayName,
@@ -68,32 +73,30 @@ import {
   PersonChip,
   StageBadge,
 } from './lead-display';
+import { useRowPress } from './use-row-press';
 import { propertyColumnLabel, propertyColumnProperty } from './lead-fields';
 import { readableSource } from '../../lib/source-label';
 
-// A roomy list: 14px text, the lead's name over its email or phone, a soft
-// rule between rows and no pinned column; wide tables scroll sideways whole.
-const HEAD_CELL = 'px-3 py-3 text-left font-medium whitespace-nowrap';
-/** The row padding: about 61px rows, or about 44px in compact rows (View options). */
+const HEAD_CELL = 'px-3 py-2.5 text-left font-medium whitespace-nowrap';
+/** The row padding: comfortable or compact rows (View options). */
 const CELL_Y = { comfortable: 'py-2.5', compact: 'py-1' } as const;
 /**
  * Below `md` a row is two lines in the Lead cell (name and stage, then type,
  * assignee, source and last activity); the other columns are for wider screens.
  */
 const WIDE = 'hidden md:table-cell';
+/**
+ * One long value sets its whole column's width, which leaves a gap beside every
+ * other row: a long stage ("Non-serviceable address") is cut, its name in the
+ * tooltip, as a long lead name is.
+ */
+const STAGE_CAP = 'max-w-[8rem]';
 
 export const DUE_TONE_CLASS = {
   overdue: 'text-rose-700 dark:text-rose-300',
   today: 'text-amber-700 dark:text-amber-300',
   upcoming: 'text-muted-foreground',
 } as const;
-
-function secondaryLine(lead: LeadListItem): string | undefined {
-  const { fullName, email, phone } = lead.contact;
-  if (fullName) return email ?? phone;
-  if (email) return phone;
-  return undefined;
-}
 
 function ariaSortFor(
   currentSort: string | undefined,
@@ -117,11 +120,14 @@ export const NO_LEAD_SELECTION: LeadSelection = { selected: new Set(), allMatchi
 const countFormat = new Intl.NumberFormat('en-CA');
 /** A menu renders in a portal, but its clicks still bubble to the row in React: stop them there. */
 const stopRowClick = (event: { stopPropagation(): void }) => event.stopPropagation();
-/** A cell's value as a quiet menu button: the arrow shows on hover and focus. */
+/**
+ * A cell's value as a quiet menu button: the arrow shows on hover and focus,
+ * over the cell's padding, so it takes no width from the columns at rest.
+ */
 const QUICK_TRIGGER =
-  'group/quick -mx-1.5 inline-flex max-w-full items-center gap-1 rounded-md px-1.5 py-0.5 outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60';
+  'group/quick relative -mx-1.5 inline-flex max-w-full items-center gap-1 rounded-md px-1.5 py-0.5 outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60';
 const QUICK_CHEVRON =
-  'size-3 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover/quick:opacity-100 group-focus-visible/quick:opacity-100 group-data-[state=open]/quick:opacity-100';
+  'absolute left-full size-3 text-muted-foreground opacity-0 transition-opacity group-hover/quick:opacity-100 group-focus-visible/quick:opacity-100 group-data-[state=open]/quick:opacity-100';
 
 export function cycleLeadSort(currentSort: string | undefined, field: string): string | undefined {
   if (currentSort === `${field}:asc`) return `${field}:desc`;
@@ -208,7 +214,7 @@ function RowActions({
           variant="ghost"
           size="icon"
           aria-label={`Actions for ${name}`}
-          className="size-7 text-muted-foreground opacity-0 transition-opacity group-focus-within/row:opacity-100 group-hover/row:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100 motion-reduce:transition-none pointer-coarse:opacity-100"
+          className="size-8 text-muted-foreground transition-opacity md:size-7 md:opacity-0 group-focus-within/row:opacity-100 group-hover/row:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100 motion-reduce:transition-none pointer-coarse:opacity-100"
           onClick={stopRowClick}
         >
           <MoreHorizontalIcon aria-hidden="true" />
@@ -284,7 +290,13 @@ export function LeadsTable({
    * its name opens `onOpen`, and the name links to `href` (the list with the
    * panel open) for a new tab.
    */
-  panel?: { openId?: string; href(leadId: string): string; onOpen(leadId: string): void };
+  panel?: {
+    openId?: string;
+    href(leadId: string): string;
+    onOpen(leadId: string): void;
+    /** The pointer rests on a lead: likely the next one opened. */
+    onHover?(leadId: string): void;
+  };
   /** A new value asks for the same page again (a lead changed in the side panel). */
   reloadToken?: number;
   /**
@@ -297,16 +309,21 @@ export function LeadsTable({
   /** What can be done with the ticked leads, shown beside their count. */
   selectionActions?: ReactNode;
   /**
-   * False when the parent shows the count and actions itself (the inbox does,
-   * in its toolbar), so ticking a row does not push the table down.
+   * False when the parent renders its own selection actions.
    */
   selectionBar?: boolean;
   /** Told how many leads match the filters, and which are on the page, each time a page arrives. */
-  onLoaded?(info: { total: number; rowIds: readonly string[] }): void;
+  onLoaded?(info: {
+    total: number;
+    rowIds: readonly string[];
+    page: number;
+    pageSize: number;
+  }): void;
   /** Row padding, the viewer's choice in View options. */
   density?: TableDensity;
 }) {
   const router = useRouter();
+  const press = useRowPress(panel?.onHover);
   const [pageSizeChoice, setPageSizeChoice] = useStoredChoice<LeadPageSize>(
     LEAD_PAGE_SIZE_KEY,
     LEAD_PAGE_SIZES,
@@ -368,6 +385,8 @@ export function LeadsTable({
       reportLoaded.current?.({
         total: loadedPage.page.total,
         rowIds: loadedPage.leads.map((lead) => lead.id),
+        page: loadedPage.page.page,
+        pageSize: loadedPage.page.pageSize,
       });
   }, [loadedPage]);
   const rows = leads.data?.leads ?? [];
@@ -404,8 +423,8 @@ export function LeadsTable({
     'stage',
     'assignee',
     'nextTask',
-    'source',
     'created',
+    'source',
     'activity',
   ];
   const selecting = selection !== undefined && onSelectionChange !== undefined;
@@ -496,7 +515,7 @@ export function LeadsTable({
   }
 
   return (
-    <div className="flex flex-col gap-3">
+    <div className="@container/lead-table flex min-w-0 flex-col overflow-hidden rounded-xl border bg-card">
       {initialLoading ? (
         <span role="status" aria-label="Loading leads…" className="sr-only">
           Loading leads…
@@ -506,7 +525,7 @@ export function LeadsTable({
         <div
           role="status"
           aria-label="Selected leads"
-          className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border bg-muted/40 px-3 py-2 text-sm"
+          className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b bg-primary/5 px-3 py-2 text-[13px]"
         >
           <span className="font-medium tabular-nums">
             {selection.allMatching
@@ -532,15 +551,21 @@ export function LeadsTable({
           {selectionActions ? <span className="ml-auto flex gap-2">{selectionActions}</span> : null}
         </div>
       ) : null}
-      <div className="overflow-x-auto rounded-lg border">
+      <div
+        role="region"
+        aria-label="Lead table"
+        tabIndex={0}
+        className="max-h-[max(16rem,calc(100dvh-18rem-var(--crm-preview-height,0px)))] overflow-auto outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+      >
         <table
-          className="w-full text-sm md:min-w-[880px]"
+          className="w-full border-separate border-spacing-0 text-[13px] md:min-w-[760px]"
+          aria-label="Leads"
           aria-busy={initialLoading || leads.loading}
         >
-          <thead>
-            <tr className="border-b bg-muted/40 text-left text-xs text-muted-foreground">
+          <thead className="sticky top-0 z-10 bg-muted text-muted-foreground [&_th]:border-b">
+            <tr className="text-left text-[12px]">
               {selecting ? (
-                <th scope="col" className="w-10 py-3 pr-0 pl-3 text-left">
+                <th scope="col" className="w-10 py-2.5 pr-0 pl-3 text-left">
                   <Checkbox
                     aria-label="Select all leads on this page"
                     checked={pageTicked ? true : tickedOnPage > 0 ? 'indeterminate' : false}
@@ -549,6 +574,16 @@ export function LeadsTable({
                     className="block"
                   />
                 </th>
+              ) : null}
+              {showCol('created') ? (
+                <SortableHeader
+                  className={WIDE}
+                  label="Submitted"
+                  field="createdAt"
+                  currentSort={query.sort}
+                  canSort={canSort}
+                  onSort={onSort}
+                />
               ) : null}
               <SortableHeader
                 label="Lead"
@@ -613,16 +648,6 @@ export function LeadsTable({
                   Source
                 </th>
               ) : null}
-              {showCol('created') ? (
-                <SortableHeader
-                  className={WIDE}
-                  label="Created"
-                  field="createdAt"
-                  currentSort={query.sort}
-                  canSort={canSort}
-                  onSort={onSort}
-                />
-              ) : null}
               {showCol('activity') ? (
                 query.archived ? (
                   <th scope="col" className={cn(HEAD_CELL, WIDE)}>
@@ -639,7 +664,7 @@ export function LeadsTable({
                   />
                 )
               ) : null}
-              <th scope="col" className={cn('w-10 px-2', WIDE)}>
+              <th scope="col" className="w-9 px-1.5">
                 <span className="sr-only">Actions</span>
               </th>
             </tr>
@@ -649,36 +674,32 @@ export function LeadsTable({
               <TableRowsSkeleton columns={columnCount} />
             ) : rows.length === 0 ? (
               <tr>
-                <td colSpan={columnCount} className="px-3 py-10 text-center text-muted-foreground">
-                  {query.archived ? (
-                    'The archive is empty.'
-                  ) : query.due ? (
-                    'No follow-ups due today or earlier.'
-                  ) : hasFilters ? (
-                    <>
-                      <span>No leads match these filters.</span>
-                      {onClearFilters ? (
-                        <>
-                          {' '}
-                          <button
-                            type="button"
-                            className="font-medium text-foreground underline"
-                            onClick={onClearFilters}
-                          >
-                            Clear filters
-                          </button>
-                        </>
-                      ) : null}
-                    </>
-                  ) : (
-                    'No leads yet.'
-                  )}
+                <td colSpan={columnCount} className="px-3 py-10">
+                  <EmptyState
+                    bare
+                    icon={<InboxIcon />}
+                    title={
+                      query.archived
+                        ? 'The archive is empty.'
+                        : query.due
+                          ? 'No follow-ups due today or earlier.'
+                          : hasFilters
+                            ? 'No leads match these filters.'
+                            : 'No leads yet.'
+                    }
+                    action={
+                      !query.archived && !query.due && hasFilters && onClearFilters ? (
+                        <Button type="button" variant="outline" size="sm" onClick={onClearFilters}>
+                          Clear filters
+                        </Button>
+                      ) : null
+                    }
+                  />
                 </td>
               </tr>
             ) : (
               rows.map((lead) => {
                 const assignee = assigneeName(lead.assignedActorId, members);
-                const secondary = secondaryLine(lead);
                 const lastChange = query.archived
                   ? (lead.deletedAt ?? lead.updatedAt)
                   : lead.updatedAt;
@@ -686,7 +707,9 @@ export function LeadsTable({
                   <tr
                     key={lead.id}
                     aria-current={panel?.openId === lead.id ? 'true' : undefined}
-                    className="group/row cursor-pointer border-b transition-colors last:border-0 hover:bg-muted/40 aria-[current=true]:bg-muted/60"
+                    data-selected={isTicked(lead.id) || undefined}
+                    className="group/row cursor-pointer transition-colors hover:bg-muted/40 data-[selected=true]:bg-primary/5 aria-[current=true]:bg-primary/10 [&:not(:last-child)>td]:border-b"
+                    {...press.rowProps(lead.id)}
                     onClick={(event) => {
                       // Let a real link, a modifier-click or a text selection behave natively;
                       // the checkbox cell ticks the row and opens nothing.
@@ -696,7 +719,7 @@ export function LeadsTable({
                       ) {
                         return;
                       }
-                      if (window.getSelection()?.toString()) return;
+                      if (press.selectedText(event)) return;
                       openLead(lead);
                     }}
                   >
@@ -713,11 +736,22 @@ export function LeadsTable({
                         />
                       </td>
                     ) : null}
-                    <td className={cn(cell, 'w-full max-w-0 md:w-auto md:max-w-[260px]')}>
+                    {showCol('created') ? (
+                      <td
+                        className={cn(cell, WIDE, 'whitespace-nowrap text-muted-foreground')}
+                        title={dateTimeLabel(lead.createdAt)}
+                      >
+                        {recentOrDate(lead.createdAt)}
+                      </td>
+                    ) : null}
+                    <td className={cn(cell, 'w-full max-w-0 md:w-auto md:max-w-[210px]')}>
                       <span className="flex min-w-0 items-center gap-1.5">
                         <Link
                           href={leadHref(lead)}
                           data-lead-id={lead.id}
+                          title={leadDisplayName(lead.contact)}
+                          // The panel opens in the browser: a page read ahead per row is wasted.
+                          prefetch={panel ? false : undefined}
                           className={cn(
                             'min-w-0 truncate text-foreground hover:underline',
                             leadNameWeight(lead.isNew),
@@ -741,11 +775,6 @@ export function LeadsTable({
                           </span>
                         ) : null}
                       </span>
-                      {secondary ? (
-                        <span className="hidden truncate text-xs text-muted-foreground md:block">
-                          {secondary}
-                        </span>
-                      ) : null}
                       <span
                         data-slot="lead-row-phone-meta"
                         className="mt-0.5 block truncate text-xs text-muted-foreground md:hidden"
@@ -754,14 +783,20 @@ export function LeadsTable({
                           query.type ? undefined : leadTypeLabel(lead.leadType),
                           assignee ?? 'Unassigned',
                           readableSource(lead.source),
-                          relativeTime(lastChange),
+                          recentOrDate(lastChange),
                         ]
                           .filter(Boolean)
                           .join(' · ')}
                       </span>
                     </td>
                     {query.type || !showCol('type') ? null : (
-                      <td className={cn(cell, WIDE, 'whitespace-nowrap text-muted-foreground')}>
+                      <td
+                        className={cn(
+                          cell,
+                          WIDE,
+                          'min-w-[120px] whitespace-nowrap text-muted-foreground',
+                        )}
+                      >
                         {leadTypeLabel(lead.leadType)}
                       </td>
                     )}
@@ -777,7 +812,11 @@ export function LeadsTable({
                               aria-label={`Change stage of ${leadDisplayName(lead.contact)}, now ${leadStageLabel(lead.leadType, lead.stage)}`}
                               className={QUICK_TRIGGER}
                             >
-                              <StageBadge leadType={lead.leadType} stage={lead.stage} />
+                              <StageBadge
+                                leadType={lead.leadType}
+                                stage={lead.stage}
+                                className={STAGE_CAP}
+                              />
                               <ChevronDownIcon aria-hidden="true" className={QUICK_CHEVRON} />
                             </DropdownMenuTrigger>
                             <DropdownMenuContent align="start" onClick={stopRowClick}>
@@ -795,7 +834,11 @@ export function LeadsTable({
                             </DropdownMenuContent>
                           </DropdownMenu>
                         ) : (
-                          <StageBadge leadType={lead.leadType} stage={lead.stage} />
+                          <StageBadge
+                            leadType={lead.leadType}
+                            stage={lead.stage}
+                            className={STAGE_CAP}
+                          />
                         )}
                       </td>
                     ) : null}
@@ -805,45 +848,16 @@ export function LeadsTable({
                         {...(canQuickEdit ? { 'data-row-select': true } : {})}
                       >
                         {canQuickEdit ? (
-                          <DropdownMenu>
-                            <DropdownMenuTrigger
-                              disabled={quickBusy === lead.id}
-                              aria-label={`Change assignee of ${leadDisplayName(lead.contact)}, now ${assignee ?? 'unassigned'}`}
-                              className={QUICK_TRIGGER}
-                            >
-                              {assignee ? (
-                                <PersonChip name={assignee} size="xs" />
-                              ) : (
-                                <span className="text-muted-foreground">Unassigned</span>
-                              )}
-                              <ChevronDownIcon aria-hidden="true" className={QUICK_CHEVRON} />
-                            </DropdownMenuTrigger>
-                            <DropdownMenuContent align="start" onClick={stopRowClick}>
-                              <DropdownMenuLabel>Assign to</DropdownMenuLabel>
-                              {lead.assignedActorId !== null ? (
-                                <DropdownMenuItem
-                                  onSelect={() => void quickUpdate(lead, { assignedActorId: null })}
-                                >
-                                  Unassigned
-                                </DropdownMenuItem>
-                              ) : null}
-                              {members
-                                .filter((member) => member.actorId !== lead.assignedActorId)
-                                .map((member) => (
-                                  <DropdownMenuItem
-                                    key={member.actorId}
-                                    onSelect={() =>
-                                      void quickUpdate(lead, { assignedActorId: member.actorId })
-                                    }
-                                  >
-                                    {memberName(member)}
-                                    {member.isSelf ? ' (you)' : ''}
-                                  </DropdownMenuItem>
-                                ))}
-                            </DropdownMenuContent>
-                          </DropdownMenu>
+                          <LeadAssigneeMenu
+                            lead={lead}
+                            members={members}
+                            disabled={quickBusy === lead.id}
+                            onAssign={(assignedActorId) =>
+                              void quickUpdate(lead, { assignedActorId })
+                            }
+                          />
                         ) : assignee ? (
-                          <PersonChip name={assignee} size="xs" />
+                          <PersonChip name={assignee} actorId={lead.assignedActorId} size="xs" />
                         ) : (
                           <span className="text-muted-foreground">—</span>
                         )}
@@ -911,23 +925,15 @@ export function LeadsTable({
                         </span>
                       </td>
                     ) : null}
-                    {showCol('created') ? (
-                      <td
-                        className={cn(cell, WIDE, 'whitespace-nowrap text-muted-foreground')}
-                        title={dateTimeLabel(lead.createdAt)}
-                      >
-                        {relativeTime(lead.createdAt)}
-                      </td>
-                    ) : null}
                     {showCol('activity') ? (
                       <td
                         className={cn(cell, WIDE, 'whitespace-nowrap text-muted-foreground')}
                         title={dateTimeLabel(lastChange)}
                       >
-                        {relativeTime(lastChange)}
+                        {recentOrDate(lastChange)}
                       </td>
                     ) : null}
-                    <td className={cn('w-10 px-2 text-right', CELL_Y[density], WIDE)}>
+                    <td className={cn('w-9 px-1.5 text-right', CELL_Y[density])}>
                       <RowActions
                         name={leadDisplayName(lead.contact)}
                         pageHref={`/w/${workspaceSlug}/leads/${lead.id}`}
@@ -955,18 +961,11 @@ export function LeadsTable({
         </table>
       </div>
 
-      {/* The count, or how many are ticked, on the left; the pager only when there is more than one page. */}
       <div
         data-slot="lead-list-footer"
-        className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 text-sm text-muted-foreground"
+        className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-2 border-t bg-muted/25 px-3 py-2 text-[13px] text-muted-foreground @[50rem]/lead-table:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]"
       >
-        <p className={cn('tabular-nums', initialLoading && 'invisible')}>
-          {tickedCount > 0
-            ? `${countFormat.format(tickedCount)} of ${countFormat.format(page.total)} selected`
-            : `${countFormat.format(page.total)} lead${page.total === 1 ? '' : 's'}`}
-        </p>
-        <label className="flex items-center gap-2">
-          Leads per page
+        <label className="flex items-center gap-2 justify-self-start">
           <select
             value={pageSizeChoice}
             onChange={(event) => {
@@ -974,7 +973,7 @@ export function LeadsTable({
               if (next) setPageSizeChoice(next);
               if (page.page > 1) onPage(1);
             }}
-            className="h-8 rounded-md border bg-background px-2 text-sm text-foreground"
+            className="h-8 rounded-md border bg-background px-2 text-[13px] text-foreground"
           >
             {LEAD_PAGE_SIZES.map((size) => (
               <option key={size} value={size}>
@@ -982,9 +981,18 @@ export function LeadsTable({
               </option>
             ))}
           </select>
+          <span>Leads per page</span>
         </label>
+        <p className={cn('text-center tabular-nums', initialLoading && 'invisible')}>
+          {tickedCount > 0
+            ? `${countFormat.format(tickedCount)} of ${countFormat.format(page.total)} selected`
+            : `${countFormat.format(page.total)} lead${page.total === 1 ? '' : 's'}`}
+        </p>
         {pages > 1 || page.page > 1 ? (
-          <nav aria-label="Lead pages" className="flex items-center gap-1.5">
+          <nav
+            aria-label="Lead pages"
+            className="col-span-full flex flex-wrap items-center justify-center gap-1.5 @[50rem]/lead-table:col-span-1 @[50rem]/lead-table:justify-self-end"
+          >
             <Button
               type="button"
               variant="outline"
@@ -1034,6 +1042,94 @@ export function LeadsTable({
         ) : null}
       </div>
     </div>
+  );
+}
+
+function LeadAssigneeMenu({
+  lead,
+  members,
+  disabled,
+  onAssign,
+}: {
+  lead: LeadListItem;
+  members: readonly AssignableMember[];
+  disabled: boolean;
+  onAssign(actorId: string | null): void;
+}) {
+  const currentId = lead.assignedActorId;
+  const current = assigneeName(currentId, members);
+  const options = members.map((member) => ({
+    id: member.actorId,
+    name: memberName(member),
+    isSelf: member.isSelf,
+  }));
+  if (currentId && current && !options.some((option) => option.id === currentId)) {
+    options.unshift({ id: currentId, name: current, isSelf: false });
+  }
+
+  function option(id: string | null, name: string, isSelf = false) {
+    const selected = id === currentId;
+    return (
+      <DropdownMenuItem
+        key={id ?? 'unassigned'}
+        textValue={name}
+        title={name}
+        aria-label={isSelf ? `${name} (you)` : name}
+        aria-current={selected || undefined}
+        className={cn('min-h-9 gap-2.5 px-2 py-1.5', selected && 'bg-accent/55')}
+        onSelect={() => {
+          if (!selected) onAssign(id);
+        }}
+      >
+        {id ? (
+          <PersonChip name={name} actorId={id} className="min-w-0 flex-1" />
+        ) : (
+          <>
+            <span className="grid size-6 shrink-0 place-items-center rounded-full bg-muted text-muted-foreground">
+              <UserRoundIcon aria-hidden="true" className="size-3.5" />
+            </span>
+            <span className="flex-1">Unassigned</span>
+          </>
+        )}
+        {isSelf ? (
+          <span className="shrink-0 rounded-md bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">
+            You
+          </span>
+        ) : null}
+        <span className="grid size-4 shrink-0 place-items-center text-primary" aria-hidden="true">
+          {selected ? <CheckIcon className="size-4" /> : null}
+        </span>
+      </DropdownMenuItem>
+    );
+  }
+
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger
+        disabled={disabled}
+        aria-label={`Change assignee of ${leadDisplayName(lead.contact)}, now ${current ?? 'unassigned'}`}
+        className={QUICK_TRIGGER}
+      >
+        {current ? (
+          <PersonChip name={current} actorId={currentId} size="xs" />
+        ) : (
+          <span className="text-muted-foreground">Unassigned</span>
+        )}
+        <ChevronDownIcon aria-hidden="true" className={QUICK_CHEVRON} />
+      </DropdownMenuTrigger>
+      <DropdownMenuContent
+        align="start"
+        onClick={stopRowClick}
+        className="w-64 max-w-[calc(100vw-1rem)] rounded-xl p-1.5 shadow-lg"
+      >
+        <DropdownMenuLabel className="px-2.5 py-1.5 text-xs font-medium text-muted-foreground">
+          Assign to
+        </DropdownMenuLabel>
+        {option(null, 'Unassigned')}
+        {options.length ? <DropdownMenuSeparator className="mx-1" /> : null}
+        {options.map(({ id, name, isSelf }) => option(id, name, isSelf))}
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
 }
 

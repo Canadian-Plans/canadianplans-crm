@@ -1,7 +1,7 @@
 # Canadian Plans CRM: state of this repository
 
 Written 2026-11-12, when the repository was created, and updated
-2026-11-19 and 2026-12-13, when it was brought up to date with the GT Sales
+2026-11-19, 2026-12-13 and 2026-12-26, when it was brought up to date with the GT Sales
 CRM. Keep it current.
 
 ## Where this came from
@@ -37,7 +37,8 @@ empty database.
 
 GT Sales' own data moves, which have no use on an empty database:
 
-- `packages/db/sql/` (the CanadaWide and Get Canada Sim import scripts) and
+- `packages/db/sql/` (the CanadaWide and Get Canada Sim import scripts; only
+  `website-plan-fields.sql` was brought later) and
   their three integration tests;
 - `docs/RUNBOOKS/legacy-import.md`, `docs/RUNBOOKS/intake-fallback.md`, and the
   paste files `gcs-switch-day.sql`, `gcs-nightly-sync.sql`,
@@ -161,7 +162,56 @@ GT Sales' migrations `0042` to `0056` are **`0044` to `0058` here**, renumbered
 after this repository's own `0042` and `0043`: `0044` also keeps `0043`'s
 guard on the order's IP address and country, and `0050` (GT Sales' `0048`,
 the Get Canada Sim mirror) creates its trigger only where `0041` is applied,
-so it does nothing here. None of them is applied yet (item 7).
+so it does nothing here. All of them are applied (item 7).
+
+## Brought up to date with GT Sales (2026-12-26)
+
+Everything GT Sales merged after `357ad59`, up to `508cfc7` (PRs 162 to 246),
+came across the same way. What came across:
+
+- **New look:** the redesigned staff workspace, sign-in, dashboard, Leads and
+  Tasks, a darker dark theme, a full-height lead panel with Previous and Next,
+  filters by source and received date, and task stages Backlog and In review.
+- **Roles:** three roles in use, Owner, Manager and Agent (`leads`). The
+  others, Hiring included, are retired: nobody new can be given one, and
+  exporting leads is for owners only.
+- **Automations:** one readable list of steps instead of the canvas, emails
+  written inside the automation, real status changes as a start, the full lead
+  in a staff notification, and sending a lead to another app.
+- **Central admin** (`/central`): every site's leads, people, email, plans,
+  branding, activity and connected apps in one place. Closed to everyone until
+  a person is granted access (docs/RUNBOOKS/database.md, "central admin
+  authorization").
+- **Connected apps:** `/api/v1/apps`, with a revocable `cpak_` key (`gtak_` in
+  GT Sales).
+- **Site branding**, staff names and photos, sign-in history, optional Google
+  sign-in (`NEXT_PUBLIC_GOOGLE_SIGN_IN`) and authenticator codes
+  (`STAFF_MFA_REQUIRED`), both off.
+- **Plans** in US dollars, US addresses on internet orders, and the shared plan
+  reader for websites (docs/RUNBOOKS/website-plans.md).
+- **Hidden, by GT Sales' decision:** partner filters, commission figures and a
+  plan's commission field.
+- **Hiring stages** "Called for interview" and "No show".
+- **Reliability and speed:** never sending a database statement before the
+  previous one is answered (a patch to `postgres`, `patches/`), idle
+  connections kept for 10 minutes, faster lead saves and pages, dependency
+  updates, and the restore drill.
+- **Backups** copy whole storage buckets and download only new or changed
+  files. Here the files are in Cloudflare R2, so only the documents bucket and
+  `BACKUP_REQUIRED_BUCKETS` are copied: listing buckets would return the whole
+  Cloudflare account's.
+
+Kept as they are here: where an order was placed from (shown in the redesigned
+lead page, and left out of the ID that recognises a repeated submission), the
+website contact inbox and the backup's project check.
+
+Not brought: the admin's Docker image and disk check, CI's Blacksmith runners
+and its `live` release branch, Railway's admin preview, and the scripts and
+tests of CanadaWide's move out of its old admin. This admin stays on Vercel and
+`main` is still the release.
+
+GT Sales' migrations `0057` to `0077` are **`0059` to `0079` here**. None is
+applied yet (item 7).
 
 ## The deployment (set up 2026-11-12)
 
@@ -231,13 +281,18 @@ storefront's pre-arrival form sends.
    (Settings → Email).
 6. **The intake check** (`INTAKE_CHECK_WORKSPACE_ID`) and the AI assistant are
    off.
-7. **Migrations `0044` to `0058` (the 2026-12-13 update) are not applied yet.**
-   Apply them before this update's backend is deployed, each file in one
-   transaction with its tracker row, as for `0042` and `0043`, except `0049`
-   (one current document per lead and type): apply it after the deploy, once
-   the check in docs/RUNBOOKS/database.md ("One current document") returns no
-   rows. `0050` may be applied or left out; here it changes nothing.
-   **Migrations `0000` to `0040`, `0042` and `0043` are applied; `0041` is skipped.** `0034` to `0037` (Ask AI's saved chat,
+7. **Migrations `0059` to `0079` (the 2026-12-26 update) are not applied yet.**
+   Apply `0059` to `0074` and `0076` to `0079` before this update is merged:
+   the new backend saves hiring stages, task stages, the Manager role and US
+   dollar plans that the older constraints refuse. Apply `0075` (members with
+   the retired Hiring role become Agents) once that backend is live, because
+   the older one does not let an Agent open Hiring. Each file goes in with its
+   tracker row, in one transaction. `0066` and `0067` serve CanadaWide's old
+   admin and change nothing here.
+   **Migrations `0044` to `0058` (the 2026-12-13 update) were applied on
+   2026-12-13**, `0049` after the deploy, each with its tracker row (58 rows).
+   `0000` to `0040`, `0042` and `0043` were applied before that; `0041` is
+   skipped. `0034` to `0037` (Ask AI's saved chat,
    its sweep and its effort level), `0038` (plain tasks: a task's lead may be
    empty) and `0039` (`0039_ai_chat_erasure`: a customer's erasure reaches Ask
    AI's saved chats, and the chats of people gone from a site are deleted)

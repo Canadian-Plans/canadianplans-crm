@@ -1,3 +1,33 @@
+export {
+  CENTRAL_ACTIVITY_PAGE,
+  STAFF_SIGNED_IN,
+  CENTRAL_OVERVIEW_DAYS,
+  centralActivityEntrySchema,
+  centralActivityQuerySchema,
+  centralActivityResponseSchema,
+  type CentralActivityEntry,
+  type CentralActivityKind,
+  type CentralActivityQuery,
+  type CentralActivityResponse,
+  centralOverviewResponseSchema,
+  centralOverviewSiteSchema,
+  centralPeopleResponseSchema,
+  centralPeopleSiteSchema,
+  type CentralPeopleResponse,
+  type CentralPeopleSite,
+  type CentralOverviewResponse,
+  type CentralOverviewSite,
+  centralSettingsRequestSchema,
+  centralSettingsResponseSchema,
+  type CentralSettingsRequest,
+  type CentralSettingsResponse,
+} from './central-sales';
+export {
+  centralSalesRequestSchema,
+  centralSalesResponseSchema,
+  type CentralSalesRequest,
+  type CentralSalesResponse,
+} from './central-sales';
 /**
  * @canadian-plans/contracts — Zod request/response schemas, the canonical error
  * envelope, the OpenAPI generator, and the one typed API client consumed by
@@ -82,9 +112,15 @@ export {
   setMemberRolesResponseSchema,
   staffAuthErrorCodeSchema,
   staffPermissionNameSchema,
+  assignableStaffRoleNameSchema,
   staffRoleNameSchema,
   staffWorkspaceAccessResponseSchema,
   staffWorkspaceSchema,
+  centralStaffRequestSchema,
+  centralStaffResponseSchema,
+  centralInviteRequestSchema,
+  centralInviteResponseSchema,
+  centralAdminSessionResponseSchema,
   staffWorkspacesResponseSchema,
   type ApiError,
   type ApiErrorCode,
@@ -98,6 +134,12 @@ export {
   type StaffAuthErrorCode,
   type StaffWorkspace,
   type StaffWorkspaceAccessResponse,
+  type CentralStaffRequest,
+  type CentralStaffResponse,
+  type CentralInviteRequest,
+  type CentralInviteResponse,
+  type CentralAdminSessionResponse,
+  type StaffProfile,
   type StaffWorkspacesResponse,
   joinCheckRequestSchema,
   joinCheckResponseSchema,
@@ -114,11 +156,15 @@ export {
 export {
   assignableMemberSchema,
   listAssignableMembersResponseSchema,
+  listStaffPhotosResponseSchema,
+  STAFF_PHOTO_MAX_CHARS,
   staffDisplayNameSchema,
+  staffPhotoSchema,
   updateStaffProfileRequestSchema,
   updateStaffProfileResponseSchema,
   type AssignableMember,
   type ListAssignableMembersResponse,
+  type ListStaffPhotosResponse,
   type UpdateStaffProfileRequest,
   type UpdateStaffProfileResponse,
 } from './members';
@@ -224,6 +270,12 @@ export {
   areValidLeadColumns,
   areValidLeadPropertyFilters,
   isValidLeadPropertyFilter,
+  areValidLeadListFilters,
+  isLeadOwnFilterKey,
+  isValidLeadListFilter,
+  LEAD_OWN_FILTER_OPERATORS,
+  leadReceivedDaySchema,
+  type LeadOwnFilterKey,
   isValidLeadSort,
   leadAccessSchema,
   leadAssigneeFilterSchema,
@@ -470,6 +522,8 @@ export {
 } from './customer-email';
 
 export * from './automation-keys';
+export * from './automation-connections';
+export * from './connected-apps';
 export * from './automation-flows';
 export * from './automation-api';
 
@@ -645,6 +699,10 @@ export {
   planResponseSchema,
   planSchema,
   planSnapshotSchema,
+  planCurrencies,
+  planCurrencySchema,
+  formatPlanMoney,
+  type PlanCurrency,
   trackingNumberSchema,
   updatePlanRequestSchema,
   websitePlanSchema,
@@ -759,6 +817,7 @@ export {
   changeRequestFieldsSchema,
   createTrackedChangeRequestSchema,
   trackedChangeResponseSchema,
+  trackedUploadResponseSchema,
   trackingCodeRequestSchema,
   trackingCodeResponseSchema,
   trackingDocumentStateSchema,
@@ -779,6 +838,7 @@ export {
   type ChangeableFieldKey,
   type CreateTrackedChangeRequest,
   type TrackedChangeResponse,
+  type TrackedUploadResponse,
   type TrackingCodeRequest,
   type TrackingCodeResponse,
   type TrackingDocumentState,
@@ -921,3 +981,6 @@ export * from './analytics';
 
 export * from './website-contact';
 export * from './hiring';
+
+// Settings → Branding: a site's accent colour and logo inside the admin
+export * from './site-branding';

@@ -1,9 +1,13 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { useState } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { buildPropertyCatalog, type PropertyRow } from '@canadian-plans/contracts';
+import {
+  buildPropertyCatalog,
+  type AssignableMember,
+  type PropertyRow,
+} from '@canadian-plans/contracts';
 
-import { relativeTime } from '../../lib/dates';
+import { recentOrDate } from '../../lib/dates';
 import { readableSource } from '../../lib/source-label';
 import type { InboxQuery } from './inbox-query';
 import { LeadsTable, NO_LEAD_SELECTION, type LeadSelection } from './leads-table';
@@ -139,17 +143,42 @@ describe('LeadsTable', () => {
     expect(screen.queryByRole('columnheader', { name: 'Source' })).toBeNull();
     expect(screen.getByRole('columnheader', { name: 'Stage' })).toBeTruthy();
     const cell = name.closest('td');
-    // The email sits on its own line under the name, not beside it.
-    const secondary = screen.getByText('avery@example.com');
-    expect(secondary.closest('td')).toBe(cell);
-    expect(secondary.className).toContain('block');
-    expect(name.parentElement?.contains(secondary)).toBe(false);
-    expect(name.compareDocumentPosition(secondary) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    // No pinned name column and no cell grid.
+    // The name stands alone: the email is on the lead and in the row's menu.
+    expect(screen.queryByText('avery@example.com')).toBeNull();
+    // When the lead came in is the first column, dated once it is over two days old.
+    expect(screen.getAllByRole('columnheader')[0]?.textContent).toContain('Submitted');
+    expect(name.closest('tr')?.querySelector('td')?.textContent).toMatch(/Oct.*20.*2026/);
+    // The header sticks during scrolling without pinning the name column.
     expect(cell?.className).not.toContain('sticky');
     expect(cell?.className).toContain('py-2.5');
-    expect(name.closest('table')?.className).not.toContain('border-separate');
+    expect(name.closest('table')?.querySelector('thead')?.className).toContain('sticky');
     expect(name.closest('tr')?.className).toContain('border-b');
+  });
+
+  it('cuts a long stage, so one lead does not widen the column, and keeps its name in the tooltip', async () => {
+    const page = await mocks.getStaffLeads();
+    mocks.getStaffLeads.mockResolvedValue({
+      ...page,
+      leads: [{ ...page.leads[0], stage: 'non_serviceable_address' }],
+    });
+    render(
+      <LeadsTable
+        workspaceSlug="canadawide"
+        workspaceId={WORKSPACE}
+        accessToken="staff-token"
+        members={[]}
+        query={query}
+        catalog={catalog}
+        canUseProperties
+        onPage={vi.fn()}
+      />,
+    );
+    const name = await screen.findByRole('link', { name: 'Avery Example' });
+    const row = name.closest('tr');
+    const badge = row?.querySelectorAll('td')[2]?.querySelector('[title]');
+    expect(badge?.getAttribute('title')).toBe('Non-serviceable address');
+    expect(badge?.className).toContain('max-w-');
+    expect(badge?.querySelector('.truncate')?.textContent).toBe('Non-serviceable address');
   });
 
   it('marks the row whose lead is open in the side panel', async () => {
@@ -174,7 +203,7 @@ describe('LeadsTable', () => {
     const name = await screen.findByRole('link', { name: 'Avery Example' });
     const tr = name.closest('tr');
     expect(tr?.getAttribute('aria-current')).toBe('true');
-    expect(tr?.className).toContain('aria-[current=true]:bg-muted/60');
+    expect(tr?.className).toContain('aria-[current=true]:bg-primary/10');
     expect(name.getAttribute('href')).toBe(
       '/w/canadawide/leads?lead=90000000-0000-4000-8000-000000000001',
     );
@@ -238,17 +267,22 @@ describe('LeadsTable', () => {
           'Internet',
           'Unassigned',
           readableSource('direct'),
-          relativeTime('2026-10-21T10:00:00.000Z'),
+          recentOrDate('2026-10-21T10:00:00.000Z'),
         ].join(' · '),
       );
-      // The email line and every other column are for wider screens; the table fits a phone.
-      expect(screen.getByText('avery@example.com').className).toMatch(/(^| )hidden( |$)/);
+      // Extra fields stay off phones, while row actions remain available.
       const row = leadCell.closest('tr');
-      const others = [...(row?.querySelectorAll('td') ?? [])].filter((td) => td !== leadCell);
+      if (!row) throw new Error('expected the lead row');
+      const action = within(row).getByRole('button', { name: 'Actions for Avery Example' });
+      const actionCell = action.closest('td');
+      expect(actionCell?.className).not.toContain('hidden');
+      const others = [...(row?.querySelectorAll('td') ?? [])].filter(
+        (td) => td !== leadCell && td !== actionCell,
+      );
       expect(others.length).toBeGreaterThan(5);
       for (const td of others) expect(td.className).toContain('hidden md:table-cell');
       const table = name.closest('table');
-      expect(table?.className).toContain('md:min-w-[880px]');
+      expect(table?.className).toContain('md:min-w-[760px]');
       expect(table?.className).not.toMatch(/(^| )min-w-/);
       // The whole row still opens the lead.
       if (meta) fireEvent.click(meta);
@@ -488,7 +522,7 @@ describe('LeadsTable', () => {
       );
       const pager = await screen.findByRole('navigation', { name: 'Lead pages' });
       expect(pager.textContent).toContain('Page 2 of 27');
-      expect(footer().firstElementChild?.textContent).toBe('1,320 leads');
+      expect(footer().querySelector('p')?.textContent).toBe('1,320 leads');
       fireEvent.click(within(pager).getByRole('button', { name: 'First page' }));
       expect(onPage).toHaveBeenLastCalledWith(1);
       fireEvent.click(within(pager).getByRole('button', { name: 'Previous' }));
@@ -556,7 +590,13 @@ describe('LeadsTable', () => {
     let latest: LeadSelection = NO_LEAD_SELECTION;
 
     /** The table with its selection held by a parent, as the inbox holds it. */
-    function Selectable({ total = 2 }: { total?: number }) {
+    function Selectable({
+      total = 2,
+      members = [],
+    }: {
+      total?: number;
+      members?: readonly AssignableMember[];
+    }) {
       const [selection, setSelection] = useState<LeadSelection>(NO_LEAD_SELECTION);
       latest = selection;
       return (
@@ -564,7 +604,7 @@ describe('LeadsTable', () => {
           workspaceSlug="canadawide"
           workspaceId={WORKSPACE}
           accessToken="staff-token"
-          members={[]}
+          members={members}
           query={{ ...query, columns: undefined }}
           catalog={catalog}
           canUseProperties
@@ -593,7 +633,20 @@ describe('LeadsTable', () => {
     it('changes a stage and an assignee from the row, without opening the lead', async () => {
       mocks.updateStaffLead.mockReset();
       mocks.updateStaffLead.mockResolvedValue({ requestId: 'req_test' });
-      render(<Selectable />);
+      const actorId = '90000000-0000-4000-8000-000000000064';
+      render(
+        <Selectable
+          members={[
+            {
+              membershipId: actorId,
+              actorId,
+              displayName: 'Sam Rivers',
+              roles: ['leads'],
+              isSelf: true,
+            },
+          ]}
+        />,
+      );
       const stage = await screen.findByRole('button', {
         name: 'Change stage of Avery Example, now New',
       });
@@ -612,7 +665,17 @@ describe('LeadsTable', () => {
         screen.getByRole('button', { name: 'Change assignee of Blake Example, now unassigned' }),
         { button: 0, ctrlKey: false },
       );
-      expect(await screen.findByRole('menu')).toBeTruthy();
+      const menu = await screen.findByRole('menu');
+      expect(
+        within(menu).getByRole('menuitem', { name: 'Unassigned' }).getAttribute('aria-current'),
+      ).toBe('true');
+      fireEvent.click(within(menu).getByRole('menuitem', { name: 'Sam Rivers (you)' }));
+      await waitFor(() =>
+        expect(mocks.updateStaffLead).toHaveBeenCalledWith('staff-token', WORKSPACE, LEAD_2, {
+          assignedActorId: actorId,
+        }),
+      );
+      expect(onOpen).not.toHaveBeenCalled();
     });
 
     it('says why a move was refused', async () => {
@@ -659,7 +722,9 @@ describe('LeadsTable', () => {
     it('ticks a row without opening it; the row and its name still open the lead', async () => {
       render(<Selectable />);
       const avery = await screen.findByRole('checkbox', { name: 'Select Avery Example' });
-      expect(onLoaded).toHaveBeenCalledWith({ total: 2, rowIds: [LEAD_1, LEAD_2] });
+      expect(onLoaded).toHaveBeenCalledWith(
+        expect.objectContaining({ total: 2, rowIds: [LEAD_1, LEAD_2], page: 1 }),
+      );
       expect(screen.queryByRole('status', { name: 'Selected leads' })).toBeNull();
 
       fireEvent.click(avery);
@@ -669,9 +734,9 @@ describe('LeadsTable', () => {
       const bar = screen.getByRole('status', { name: 'Selected leads' });
       expect(within(bar).getByText('1 selected')).toBeTruthy();
       // The footer says how many of the list are ticked.
-      expect(
-        document.querySelector('[data-slot="lead-list-footer"]')?.firstElementChild?.textContent,
-      ).toBe('1 of 2 selected');
+      expect(document.querySelector('[data-slot="lead-list-footer"] p')?.textContent).toBe(
+        '1 of 2 selected',
+      );
       // What can be done with the ticked leads sits in the bar.
       expect(within(bar).getByRole('button', { name: 'Export' })).toBeTruthy();
       // A click in the checkbox's cell, beside the box, opens nothing either.

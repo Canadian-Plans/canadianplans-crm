@@ -2,7 +2,7 @@
 
 import { useMemo, useState } from 'react';
 import type { AssignableMember } from '@canadian-plans/contracts';
-import { staffRoleNames, type StaffRoleName } from '@canadian-plans/types';
+import { assignableStaffRoleNames, type AssignableStaffRoleName } from '@canadian-plans/types';
 import {
   Badge,
   Button,
@@ -17,9 +17,10 @@ import {
 import { Search, ShieldCheck } from 'lucide-react';
 
 import { listWorkspaceMembers, revokeStaff, setMemberRoles } from '../lib/api';
-import { memberName, ROLE_LABELS } from '../lib/people';
+import { currentRole, mayManagePerson, memberName, ROLE_LABELS } from '../lib/people';
 import { describeError } from '../lib/error-text';
 import { useResource } from '../lib/use-resource';
+import { RoleChoice } from './role-choice';
 import { useStaffSession } from './staff-session-provider';
 import { LoadingSkeleton } from './crm/loading-skeleton';
 import { toastPromise } from '../lib/toast';
@@ -35,9 +36,9 @@ function memberInitials(name: string): string {
  * Who works on this site: each active member under the name they chose, with
  * their roles, so the owner can see who has not set a name yet. Names only,
  * never emails: every role can read this list. The owner can also remove
- * someone's access or change their roles ("Edit access"); the backend refuses
- * both on yourself, so neither is offered there, and past work stays on the
- * leads.
+ * someone's access or change their role ("Edit access"), and a manager can
+ * remove agents; the backend refuses both on yourself, so neither is offered
+ * there, and past work stays on the leads.
  */
 export function TeamList({ workspaceSlug }: { workspaceSlug: string }) {
   const staff = useStaffSession();
@@ -53,10 +54,10 @@ export function TeamList({ workspaceSlug }: { workspaceSlug: string }) {
   const team = useResource(load);
   const [removeTarget, setRemoveTarget] = useState<AssignableMember>();
   const [editTarget, setEditTarget] = useState<AssignableMember>();
-  const [editRoles, setEditRoles] = useState<readonly StaffRoleName[]>([]);
+  const [editRole, setEditRole] = useState<AssignableStaffRoleName>();
   const [busy, setBusy] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
-  const [roleFilter, setRoleFilter] = useState<'all' | StaffRoleName>('all');
+  const [roleFilter, setRoleFilter] = useState<'all' | AssignableStaffRoleName>('all');
 
   async function remove(member: AssignableMember) {
     if (!accessToken || !workspaceId) return;
@@ -81,31 +82,23 @@ export function TeamList({ workspaceSlug }: { workspaceSlug: string }) {
 
   function openEdit(member: AssignableMember) {
     setEditTarget(member);
-    setEditRoles(member.roles);
+    setEditRole(currentRole(member.roles));
   }
 
-  function toggleEditRole(role: StaffRoleName) {
-    setEditRoles((current) =>
-      current.includes(role)
-        ? current.filter((entry) => entry !== role)
-        : staffRoleNames.filter((entry) => entry === role || current.includes(entry)),
-    );
-  }
-
-  async function saveRoles(member: AssignableMember, roles: readonly StaffRoleName[]) {
+  async function saveRole(member: AssignableMember, role: AssignableStaffRoleName) {
     if (!accessToken || !workspaceId) return;
     setBusy(true);
     try {
-      await toastPromise(setMemberRoles(accessToken, workspaceId, member.membershipId, roles), {
+      await toastPromise(setMemberRoles(accessToken, workspaceId, member.membershipId, [role]), {
         loading: `Saving ${memberName(member)}'s access…`,
-        success: `${memberName(member)} now has: ${roles.map((role) => ROLE_LABELS[role]).join(', ')}.`,
+        success: `${memberName(member)} now has the ${ROLE_LABELS[role]} role.`,
         error: (error) =>
-          `${memberName(member)}'s access did not change. ${describeError(error, 'change their roles')}`,
+          `${memberName(member)}'s access did not change. ${describeError(error, 'change their role')}`,
       });
       team.mutate((current) => ({
         ...current,
         members: current.members.map((entry) =>
-          entry.membershipId === member.membershipId ? { ...entry, roles: [...roles] } : entry,
+          entry.membershipId === member.membershipId ? { ...entry, roles: [role] } : entry,
         ),
       }));
     } catch {
@@ -132,17 +125,10 @@ export function TeamList({ workspaceSlug }: { workspaceSlug: string }) {
 
   return (
     <section aria-labelledby="team-heading" className="flex flex-col gap-4">
-      <div className="flex items-center justify-between border-b border-border/70">
-        <div className="flex items-center gap-6">
-          <div className="border-b-2 border-foreground pb-2.5">
-            <h2 id="team-heading" className="text-sm font-medium text-foreground">
-              Team Members
-            </h2>
-          </div>
-        </div>
-        <p className="hidden pb-2.5 text-xs text-muted-foreground sm:block">
-          Everyone with access to this site, under the name they set for themselves.
-        </p>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 id="team-heading" className="text-sm font-semibold text-foreground">
+          Team Members
+        </h2>
       </div>
 
       <div className="flex flex-wrap items-center gap-2.5">
@@ -154,7 +140,7 @@ export function TeamList({ workspaceSlug }: { workspaceSlug: string }) {
           <Input
             type="search"
             aria-label="Filter team members"
-            placeholder="Filter..."
+            placeholder="Search members"
             value={searchQuery}
             onChange={(event) => setSearchQuery(event.target.value)}
             className="pl-9"
@@ -165,13 +151,13 @@ export function TeamList({ workspaceSlug }: { workspaceSlug: string }) {
           value={roleFilter}
           onChange={(event) => {
             const value = event.target.value;
-            const matched = staffRoleNames.find((role) => role === value);
+            const matched = assignableStaffRoleNames.find((role) => role === value);
             setRoleFilter(matched ?? 'all');
           }}
           className="h-9 rounded-md border border-input bg-background px-3 text-xs font-medium text-foreground shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           <option value="all">All Team Roles</option>
-          {staffRoleNames.map((role) => (
+          {assignableStaffRoleNames.map((role) => (
             <option key={role} value={role}>
               {ROLE_LABELS[role]}
             </option>
@@ -186,11 +172,11 @@ export function TeamList({ workspaceSlug }: { workspaceSlug: string }) {
       ) : !team.data ? (
         <LoadingSkeleton label="Loading the team…" variant="list" />
       ) : (
-        <div className="overflow-hidden rounded-xl border border-border/80 bg-card/30">
-          <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 border-b border-border/70 bg-muted/20 px-4 py-2.5 text-xs font-medium text-muted-foreground md:grid-cols-[minmax(0,1.4fr)_minmax(120px,1fr)_88px_200px]">
+        <div className="crm-settings-surface overflow-hidden rounded-xl border border-border/80 bg-card/30">
+          <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 border-b border-border/70 bg-muted/20 px-4 py-2.5 text-xs font-medium text-muted-foreground @min-[640px]/settings:grid-cols-[minmax(0,1.4fr)_minmax(85px,1fr)_66px_176px]">
             <span>Members ({filteredMembers.length})</span>
-            <span className="hidden md:block">Role</span>
-            <span className="hidden md:block">Status</span>
+            <span className="hidden @min-[640px]/settings:block">Role</span>
+            <span className="hidden @min-[640px]/settings:block">Status</span>
             <span className="text-right">Access</span>
           </div>
 
@@ -200,7 +186,7 @@ export function TeamList({ workspaceSlug }: { workspaceSlug: string }) {
               return (
                 <li
                   key={member.membershipId}
-                  className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1.5 px-4 py-3 text-sm transition-colors hover:bg-muted/20 md:gap-y-0 md:grid-cols-[minmax(0,1.4fr)_minmax(120px,1fr)_88px_200px]"
+                  className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1.5 px-4 py-3 text-sm transition-colors hover:bg-muted/20 @min-[640px]/settings:gap-y-0 @min-[640px]/settings:grid-cols-[minmax(0,1.4fr)_minmax(85px,1fr)_66px_176px]"
                 >
                   <div className="flex min-w-0 items-center gap-3">
                     <div
@@ -226,35 +212,39 @@ export function TeamList({ workspaceSlug }: { workspaceSlug: string }) {
                     </div>
                   </div>
 
-                  <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-muted-foreground max-md:col-start-1 max-md:pl-12 md:block">
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-muted-foreground @max-[640px]/settings:col-start-1 @max-[640px]/settings:pl-12 @min-[640px]/settings:block">
                     {member.roles.map((role, index) => (
                       <span key={role}>
-                        {index > 0 ? <span className="max-md:hidden">, </span> : null}
-                        <span className="max-md:inline-block max-md:rounded-md max-md:border max-md:border-border/70 max-md:bg-muted/40 max-md:px-2 max-md:py-0.5 max-md:text-foreground">
+                        {index > 0 ? (
+                          <span className="@max-[640px]/settings:hidden">, </span>
+                        ) : null}
+                        <span className="@max-[640px]/settings:inline-block @max-[640px]/settings:rounded-md @max-[640px]/settings:border @max-[640px]/settings:border-border/70 @max-[640px]/settings:bg-muted/40 @max-[640px]/settings:px-2 @max-[640px]/settings:py-0.5 @max-[640px]/settings:text-foreground">
                           {ROLE_LABELS[role]}
                         </span>
                       </span>
                     ))}
                   </div>
 
-                  <div className="hidden items-center gap-1.5 text-xs text-muted-foreground md:flex">
+                  <div className="hidden items-center gap-1.5 text-xs text-muted-foreground @min-[640px]/settings:flex">
                     <ShieldCheck className="size-4 text-muted-foreground" aria-hidden="true" />
                     <span>Active</span>
                   </div>
 
-                  <div className="flex items-center justify-end gap-2 max-md:col-start-2 max-md:row-span-2 max-md:row-start-1">
-                    {isOwner && !member.isSelf ? (
+                  <div className="flex items-center justify-end gap-2 @max-[640px]/settings:col-start-2 @max-[640px]/settings:row-span-2 @max-[640px]/settings:row-start-1">
+                    {!member.isSelf && mayManagePerson(workspace?.roles, member.roles) ? (
                       <>
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          disabled={busy}
-                          aria-label={`Edit access for ${name}`}
-                          onClick={() => openEdit(member)}
-                        >
-                          Edit access
-                        </Button>
+                        {isOwner ? (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            disabled={busy}
+                            aria-label={`Edit access for ${name}`}
+                            onClick={() => openEdit(member)}
+                          >
+                            Edit access
+                          </Button>
+                        ) : null}
                         <Button
                           type="button"
                           variant="outline"
@@ -293,37 +283,19 @@ export function TeamList({ workspaceSlug }: { workspaceSlug: string }) {
               The change applies at their next request.
             </DialogDescription>
           </DialogHeader>
-          <fieldset className="flex flex-col gap-2">
-            <legend className="sr-only">Roles</legend>
-            {staffRoleNames.map((role) => (
-              <label key={role} className="flex cursor-pointer items-center gap-2 text-sm">
-                <input
-                  type="checkbox"
-                  checked={editRoles.includes(role)}
-                  disabled={busy}
-                  onChange={() => toggleEditRole(role)}
-                  className="size-4 accent-primary"
-                />
-                {ROLE_LABELS[role]}
-              </label>
-            ))}
-          </fieldset>
-          {editRoles.length === 0 ? (
-            <p className="text-xs text-muted-foreground">Choose at least one role.</p>
-          ) : null}
+          <RoleChoice legend="Role" value={editRole} disabled={busy} onChange={setEditRole} />
           <DialogFooter>
             <Button type="button" variant="outline" onClick={() => setEditTarget(undefined)}>
               Close
             </Button>
             <Button
               type="button"
-              disabled={busy || editRoles.length === 0}
+              disabled={busy || editRole === undefined}
               onClick={async () => {
-                if (!editTarget) return;
+                if (!editTarget || !editRole) return;
                 const target = editTarget;
-                const roles = editRoles;
                 setEditTarget(undefined);
-                await saveRoles(target, roles);
+                await saveRole(target, editRole);
               }}
             >
               Save access

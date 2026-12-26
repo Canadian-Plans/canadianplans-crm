@@ -1,5 +1,6 @@
 import {
   EMAIL_FILL_IN_KEYS,
+  formatPlanMoney,
   formatPropertyValue,
   type EmailFillInKey,
   type LeadOrder,
@@ -76,17 +77,35 @@ const PERIOD_SUFFIX: Readonly<Record<PlanSnapshot['billingPeriod'], string>> = {
   year: '/year',
 };
 
-const cad = new Intl.NumberFormat('en-CA', { style: 'currency', currency: 'CAD' });
-
-/** `$40.00/month`: the plan's price in Canadian dollars and its billing period. */
-export function formatPlanPrice(plan: Pick<PlanSnapshot, 'priceMinor' | 'billingPeriod'>): string {
-  return `${cad.format(plan.priceMinor / 100)}${PERIOD_SUFFIX[plan.billingPeriod]}`;
+/** `$40.00/month`: the plan's price in its currency and its billing period. */
+export function formatPlanPrice(
+  plan: Pick<PlanSnapshot, 'priceMinor' | 'currency' | 'billingPeriod'>,
+): string {
+  return `${formatPlanMoney(plan.priceMinor, plan.currency)}${PERIOD_SUFFIX[plan.billingPeriod]}`;
 }
 
 function text(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
   const trimmed = value.trim();
   return trimmed === '' ? undefined : trimmed;
+}
+
+/**
+ * `12 Main St, Apt 4, Austin, TX 78701`: the order form's address on one line.
+ * Nothing without a street and a city; the apartment, the province or state and
+ * the postal or ZIP code are left out when the form has none.
+ */
+function formAddress(form: Readonly<Record<string, unknown>>): string | undefined {
+  const street = text(form.streetAddress);
+  const city = text(form.city);
+  if (!street || !city) return undefined;
+  const region = [
+    text(form.state) ?? text(form.province),
+    text(form.zipCode) ?? text(form.postalCode),
+  ]
+    .filter((part) => part !== undefined)
+    .join(' ');
+  return [street, text(form.aptUnit), city, region].filter(Boolean).join(', ');
 }
 
 /** `${siteUrl}/track`, without doubling a trailing slash; nothing for a site with no address. */
@@ -127,6 +146,11 @@ export function fillInValuesForLead(
   const values = defined({
     'first name': text(lead.form.firstName) ?? firstWord,
     'last name': text(lead.form.lastName) ?? text(otherWords.join(' ')),
+    // A one-word name has no last name; this one is always there when a name is.
+    'full name':
+      text(lead.fullName)?.replace(/\s+/g, ' ') ??
+      text([text(lead.form.firstName), text(lead.form.lastName)].filter(Boolean).join(' ')),
+    address: formAddress(lead.form),
     'site name': text(site.siteName),
     plan: plan ? text(plan.name) : text(lead.form.planLabel),
     price: plan ? formatPlanPrice(plan) : undefined,
@@ -193,9 +217,11 @@ export function sampleFillInValues(
   const values = {
     'first name': 'Nadia',
     'last name': 'Khan',
+    'full name': 'Nadia Khan',
+    address: '123 Sample Street, Toronto, ON M5V 2T6',
     'site name': site.siteName,
     plan: 'Rogers 60GB',
-    price: formatPlanPrice({ priceMinor: 4000, billingPeriod: 'month' }),
+    price: formatPlanPrice({ priceMinor: 4000, currency: 'CAD', billingPeriod: 'month' }),
     'SIM number': '+1 647 555 0123',
     courier: 'Canada Post',
     'tracking number': 'LX123456789CA',

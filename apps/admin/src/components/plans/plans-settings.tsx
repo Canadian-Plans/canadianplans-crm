@@ -3,6 +3,7 @@
 import { useState, type JSX } from 'react';
 import {
   PLAN_LIMIT,
+  formatPlanMoney,
   leadTypeLabel,
   type CreatePlanRequest,
   type Plan,
@@ -26,14 +27,12 @@ import { describeError } from '../../lib/error-text';
 import { usePropertyModel } from '../properties/use-property-model';
 import { useStaffSession } from '../staff-session-provider';
 import { PLAN_DOCUMENT_TYPES } from './document-types';
-import { BILLING_PERIOD_LABELS, PlanEditor, commissionLabel } from './plan-editor';
+import { BILLING_PERIOD_LABELS, PlanEditor } from './plan-editor';
 import { usePlans } from './use-plans';
 import { LoadingSkeleton } from '../crm/loading-skeleton';
 
-const price = new Intl.NumberFormat('en-CA', { style: 'currency', currency: 'CAD' });
-
-/** Roles whose members hold `order.manage`; the backend checks it again on every write. */
-const ORDER_MANAGER_ROLES = ['owner', 'orders'];
+/** Roles whose members hold `plan.manage`; the backend checks it again on every write. */
+const PLAN_MANAGER_ROLES = ['owner', 'manager'];
 
 /** What went wrong with a write, in words staff can act on. */
 function planError(error: unknown): string {
@@ -60,7 +59,7 @@ function activeFirst(plans: readonly Plan[]): Plan[] {
 /**
  * Settings → Plans: the plans the site sells, one list per order lead type.
  * Every member can read it; adding, editing and the Active switch show only to
- * members with `order.manage` (the owner and orders roles), which the backend
+ * members with `plan.manage` (the owner and managers), which the backend
  * checks again on every write.
  */
 export function PlansSettings({ workspaceSlug }: { workspaceSlug: string }): JSX.Element {
@@ -68,9 +67,7 @@ export function PlansSettings({ workspaceSlug }: { workspaceSlug: string }): JSX
   const workspace = staff.workspaces.find((item) => item.slug === workspaceSlug);
   const workspaceId = workspace?.id;
   const accessToken = staff.accessToken;
-  const canWrite = workspace?.roles.some((role) => ORDER_MANAGER_ROLES.includes(role)) ?? false;
-  // Money is the owner's alone (`revenue.view`); the backend leaves it out for anyone else.
-  const isOwner = workspace?.roles.includes('owner') ?? false;
+  const canWrite = workspace?.roles.some((role) => PLAN_MANAGER_ROLES.includes(role)) ?? false;
 
   const {
     plans,
@@ -199,9 +196,9 @@ export function PlansSettings({ workspaceSlug }: { workspaceSlug: string }): JSX
           <section
             key={leadType}
             aria-labelledby={`plans-heading-${leadType}`}
-            className="overflow-hidden rounded-xl border border-border/80 bg-card/30"
+            className="crm-settings-surface overflow-hidden rounded-xl border border-border/80 bg-card/30"
           >
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/70 px-5 py-3.5">
+            <div className="crm-settings-section-header flex flex-wrap items-center justify-between gap-3 border-b border-border/70 px-5 py-3.5">
               <div className="flex items-center gap-2">
                 <h2
                   id={`plans-heading-${leadType}`}
@@ -246,10 +243,9 @@ export function PlansSettings({ workspaceSlug }: { workspaceSlug: string }): JSX
                         )}
                       </p>
                       <p className="text-xs text-muted-foreground">
-                        {price.format(plan.priceMinor / 100)} ·{' '}
+                        {formatPlanMoney(plan.priceMinor, plan.currency)} ·{' '}
                         {BILLING_PERIOD_LABELS[plan.billingPeriod]}
                         {plan.paymentRequired ? ' · Payment required' : ''}
-                        {plan.commission ? ` · ${commissionLabel(plan.commission)}` : ''}
                       </p>
                     </div>
                     {canWrite ? (
@@ -388,7 +384,7 @@ export function PlansSettings({ workspaceSlug }: { workspaceSlug: string }): JSX
               {...(editing ? { initial: editing } : {})}
               catalog={catalog}
               documentTypes={PLAN_DOCUMENT_TYPES}
-              canSetCommission={isOwner}
+              defaultCurrency={(plans ?? [])[0]?.currency ?? 'CAD'}
               onSave={saveEditor}
             />
           ) : null}

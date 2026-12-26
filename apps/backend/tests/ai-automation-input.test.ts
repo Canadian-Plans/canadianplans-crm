@@ -1,5 +1,11 @@
 import { describe, it, expect } from 'vitest';
-import { normalizeAutomationProposal, MemberChoiceError } from '../src/ai/automation-input.js';
+import type { FlowDraft } from '@canadian-plans/contracts';
+import {
+  definitionForModel,
+  keepStaffSettings,
+  MemberChoiceError,
+  normalizeAutomationProposal,
+} from '../src/ai/automation-input.js';
 const ME = '28000000-0000-4000-8000-000000009401';
 const OTHER = '28000000-0000-4000-8000-000000009402';
 const members = [
@@ -196,5 +202,77 @@ describe('model automation proposal normalization', () => {
         members,
       ),
     ).toThrow();
+  });
+  it('counts a notification’s outside addresses for the model and keeps them through its edit', () => {
+    const stored: FlowDraft = {
+      schemaVersion: 1,
+      trigger: { kind: 'lead_submitted', leadTypes: ['internet'], when: null },
+      steps: [
+        {
+          id: 's_notify01',
+          kind: 'notify_staff',
+          toAssignee: false,
+          actorIds: [ME],
+          note: 'Old note',
+          emails: ['desk@partner.example'],
+          includeDetails: true,
+        },
+      ],
+    };
+    const read = definitionForModel(stored);
+    expect(JSON.stringify(read)).not.toContain('@');
+    expect(read).toMatchObject({ steps: [{ otherAddresses: 1, includeDetails: true }] });
+    const edited = normalizeAutomationProposal(
+      {
+        target: { key: 'flow_abcdefghij012345', expectedRevision: 1, base: 'active' },
+        draft: {
+          name: 'Tell the team',
+          definition: {
+            trigger: stored.trigger,
+            steps: [
+              {
+                id: 's_notify01',
+                kind: 'notify_staff',
+                actorIds: [ME],
+                note: 'New note',
+                otherAddresses: 1,
+                includeDetails: true,
+              },
+            ],
+          },
+        },
+      },
+      ME,
+      members,
+    );
+    expect(keepStaffSettings(edited.draft.definition, stored).steps).toEqual([
+      { ...stored.steps[0], note: 'New note' },
+    ]);
+  });
+
+  it('leaves which app a lead is sent to for a person, and keeps the one chosen', () => {
+    const APP = '48000000-0000-4000-8000-000000009401';
+    const added = normalizeAutomationProposal(
+      proposal([{ kind: 'send_data', connectionId: APP, fields: ['email'], note: 'Check it.' }]),
+      ME,
+      members,
+    ).draft.definition;
+    expect(added.steps).toEqual([
+      { id: added.steps[0]?.id, kind: 'send_data', connectionId: null, note: 'Check it.' },
+    ]);
+    const before: FlowDraft = {
+      schemaVersion: 1,
+      trigger: null,
+      steps: [
+        { id: 's_send', kind: 'send_data', connectionId: APP, fields: ['email'], note: 'Mine.' },
+      ],
+    };
+    const edited: FlowDraft = {
+      ...before,
+      steps: [
+        { id: 's_send', kind: 'send_data', connectionId: null, note: 'Changed by the model.' },
+      ],
+    };
+    expect(keepStaffSettings(edited, before)).toEqual(before);
   });
 });

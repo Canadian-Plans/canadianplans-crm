@@ -288,17 +288,20 @@ describe('the site members list', () => {
     const page = listWorkspaceMembers('token', WORKSPACE);
     // Another site, or another person's token, is another request.
     const otherSite = listWorkspaceMembers('token', '10000000-0000-4000-8000-000000000002');
-    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(2));
+    const otherUser = listWorkspaceMembers('other-token', WORKSPACE);
+    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(3));
     answers[0]?.(json(membersBody('Ada')));
     answers[1]?.(json(membersBody('Ada')));
+    answers[2]?.(json(membersBody('Priya')));
+    expect((await otherUser).members[0]?.displayName).toBe('Priya');
     expect((await sidebar).members[0]?.displayName).toBe('Ada');
     expect(await page).toEqual(await sidebar);
     await otherSite;
 
     // Nothing is kept: the next call asks the backend again.
     const later = listWorkspaceMembers('token', WORKSPACE);
-    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(3));
-    answers[2]?.(json(membersBody('Ada L.')));
+    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(4));
+    answers[3]?.(json(membersBody('Ada L.')));
     expect((await later).members[0]?.displayName).toBe('Ada L.');
   });
 
@@ -311,7 +314,7 @@ describe('the site members list', () => {
     vi.stubGlobal('fetch', request);
 
     const before = listWorkspaceMembers('token', WORKSPACE);
-    const change = updateStaffProfile('token', 'Ada L.');
+    const change = updateStaffProfile('token', { displayName: 'Ada L.' });
     await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(2));
     answers[1]?.(
       json({

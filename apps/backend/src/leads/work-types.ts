@@ -46,6 +46,7 @@ export type UpdateLeadWorkOutcome =
   | { status: 'invalid_field'; field: string }
   /** A move the type does not allow, or one whose dispatch or activation details are missing. */
   | StageMoveRefusal
+  | { status: 'lead_stage_locked' }
   /** The required documents of the order's plan that have no approved current file. */
   | { status: 'documents_incomplete'; missing: string[] }
   /** An override reason was given but is blank. */
@@ -205,8 +206,13 @@ export interface UpdateTaskInput extends WriteScope {
 }
 
 export interface LeadWorkStore {
-  /** With `dueBy`, each type also counts its leads with a follow-up due by that day. */
-  summary(input: Scope & { dueBy?: string }): Promise<{ types: LeadTypeCount[]; archived: number }>;
+  /**
+   * With `dueBy`, each type also counts its leads with a follow-up due by that
+   * day; with `usedProperties`, it names its properties that hold data and its sources.
+   */
+  summary(
+    input: Scope & { dueBy?: string; usedProperties?: boolean },
+  ): Promise<{ types: LeadTypeCount[]; archived: number }>;
   /** The dashboard's counts for one type, received in the last `days` days or ever. */
   stats(input: Scope & { leadType: string; days?: number }): Promise<LeadStats>;
   board(
@@ -222,10 +228,10 @@ export interface LeadWorkStore {
   ): Promise<LeadBoardColumn[]>;
   /**
    * `includeWork: false` skips the timeline, tasks, related requests, identities, documents and custom values for a caller who may not see them.
-   * `catalog` is the site's property catalogue, loaded once for the request.
+   * `catalog` is the site's property catalogue, read with the lead when absent.
    */
   getLead(
-    input: Scope & { leadId: string; includeWork: boolean; catalog: PropertyCatalog },
+    input: Scope & { leadId: string; includeWork: boolean; catalog?: PropertyCatalog },
   ): Promise<LeadWorkResult | undefined>;
   previewAiLeadUpdate?(
     input: Scope & { leadId: string; field: AiLeadUpdateDraft['field'] },

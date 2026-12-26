@@ -14,12 +14,16 @@ import {
   type JobHandlerRegistry,
 } from '@canadian-plans/jobs';
 import {
+  APP_EVENT_JOB_TYPE,
   STAFF_INVITATION_JOB_TYPE,
+  SEND_DATA_JOB_TYPE,
   STAFF_NOTIFICATION_JOB_TYPE,
   TRACKING_CODE_JOB_TYPE,
 } from '@canadian-plans/contracts';
 import { z } from 'zod';
 
+import { createAppEventHandler } from '../apps/events.js';
+import { createSendDataHandler } from '../automations/send-data.js';
 import {
   createStaffNotificationHandler,
   staffNotificationEnvironmentFromEnv,
@@ -235,6 +239,14 @@ export function createOutboxJobHandlers(
   handlers.set(
     WEBSITE_CONTACT_JOB_TYPE,
     createWebsiteContactEmailHandler({ email, delivery, eligibility, env }),
+  );
+  handlers.set(
+    SEND_DATA_JOB_TYPE,
+    createSendDataHandler({ adminOrigin: staffNotificationEnvironmentFromEnv(env).adminOrigin }),
+  );
+  handlers.set(
+    APP_EVENT_JOB_TYPE,
+    createAppEventHandler({ adminOrigin: staffNotificationEnvironmentFromEnv(env).adminOrigin }),
   );
   handlers.set(
     STAFF_INVITATION_JOB_TYPE,

@@ -1,119 +1,167 @@
 import { expect, test } from '@playwright/test';
 
 /**
- * The automation builder's layout in a real browser against the real backend
- * (see playwright.leads.config.ts), on the seeded custom flow "Verified
- * follow-up". It sets the flow's switch to a known state itself and leaves the
- * flow off, as the harness seeds it, so it depends on no other journey. It
- * lives outside the serial lead journeys (leads.spec.ts) so a retry reruns this
- * test alone, not journeys whose seeded data the first pass already changed.
+ * The automation page in a real browser against the real backend (see
+ * playwright.leads.config.ts), on the seeded "Verified follow-up". It puts the
+ * automation in a known state itself and leaves it off, as the harness seeds
+ * it, so it depends on no other journey. It lives outside the serial lead
+ * journeys (leads.spec.ts) so a retry reruns this test alone, not journeys
+ * whose seeded data the first pass already changed.
  */
-test('automation builder explains setup and paths visually', async ({ page }, testInfo) => {
-  await page.setViewportSize({ width: 1440, height: 1100 });
-  await page.emulateMedia({ reducedMotion: 'no-preference' });
+test('an automation reads from top to bottom and is turned on and off in one place', async ({
+  page,
+}, testInfo) => {
+  await page.setViewportSize({ width: 1440, height: 1000 });
   await page.goto('/w/getcanadasim/automations');
   await page.getByRole('link', { name: 'Verified follow-up', exact: true }).click();
-  const canvas = page.getByRole('region', { name: 'Automation flow canvas' });
-  await expect(canvas).toBeVisible();
-  const flowSwitch = page.getByRole('switch', { name: 'Verified follow-up', exact: true });
-  if ((await flowSwitch.getAttribute('aria-checked')) !== 'true') {
-    await flowSwitch.click();
-    await expect(flowSwitch).toHaveAttribute('aria-checked', 'true');
-  }
-  await expect(flowSwitch).not.toHaveAttribute('aria-disabled', 'true');
-  await flowSwitch.click();
-  await expect(flowSwitch).toHaveAttribute('aria-checked', 'false');
-  await expect(flowSwitch).not.toHaveAttribute('aria-disabled', 'true');
-  await canvas.getByRole('button', { name: /^If\/else:/ }).click();
-  await expect(page.getByRole('navigation', { name: 'Flow setup' })).toBeVisible();
-  await expect(canvas.getByText('Yes · matches', { exact: true })).toBeVisible();
-  await expect(canvas.getByText('No · otherwise', { exact: true })).toBeVisible();
-  await expect(canvas.getByText('End of path', { exact: true })).toHaveCount(2);
-  await expect
-    .poll(() =>
-      canvas
-        .locator('.automation-node-card')
-        .first()
-        .evaluate((el) => getComputedStyle(el).animationName),
-    )
-    .toBe('automation-card-enter');
-  await page.getByRole('button', { name: 'Focus selected', exact: true }).click();
+  const status = page.getByRole('region', { name: 'Status' });
+  await expect(status).toBeVisible();
+  const turnOff = status.getByRole('button', { name: 'Turn off' });
+  if (await turnOff.isVisible()) await turnOff.click();
+
+  await status.getByRole('button', { name: 'Turn on' }).click();
+  const question = page.getByRole('dialog', { name: 'This will email customers' });
+  await expect(question).toContainText('The email a customer can get: Activated');
+  await question.getByRole('button', { name: 'Turn on' }).click();
+  await expect(status).toContainText('It runs by itself.');
+  await turnOff.click();
+  await expect(status).toContainText('It does nothing until you turn it on.');
+
+  // Both answers of the check stand side by side, and a card opens in place.
+  const steps = page.getByRole('list', { name: 'What this automation does' });
+  const yes = steps.getByRole('region', { name: 'If yes' });
+  const no = steps.getByRole('region', { name: 'If no' });
+  // Wait for the status confirmation to collapse before measuring both branches.
   await expect
     .poll(async () => {
-      const area = await canvas.boundingBox();
-      const selected = await canvas.locator('.automation-node-selected').boundingBox();
-      return (
-        area !== null &&
-        selected !== null &&
-        selected.x >= area.x &&
-        selected.y >= area.y &&
-        selected.x + selected.width <= area.x + area.width &&
-        selected.y + selected.height <= area.y + area.height
-      );
+      const [left, right] = await Promise.all([yes.boundingBox(), no.boundingBox()]);
+      return left && right && left.y === right.y && left.x < right.x;
     })
     .toBe(true);
-  await page.getByRole('button', { name: 'Fit flow', exact: true }).click();
-  await expect(page.getByRole('complementary', { name: 'If/else', exact: true })).toBeVisible();
-  await page.emulateMedia({ reducedMotion: 'reduce' });
-  await page.getByRole('button', { name: 'Fit flow', exact: true }).click();
-  await expect
-    .poll(() =>
-      canvas
-        .locator('.automation-node-card')
-        .first()
-        .evaluate((el) => getComputedStyle(el).animationName),
-    )
-    .toBe('none');
-  await expect
-    .poll(async () => {
-      const area = await canvas.boundingBox();
-      const bounds = await canvas.locator('.react-flow__node').evaluateAll((elements) =>
-        elements.map((element) => {
-          const rect = element.getBoundingClientRect();
-          return { x: rect.x, y: rect.y, right: rect.right, bottom: rect.bottom };
-        }),
-      );
-      return (
-        area !== null &&
-        bounds.every(
-          (rect) =>
-            rect.x >= area.x &&
-            rect.y >= area.y &&
-            rect.right <= area.x + area.width &&
-            rect.bottom <= area.y + area.height,
-        )
-      );
-    })
-    .toBe(true);
+  await no.getByRole('button', { name: /^Wait/ }).click();
+  await expect(no.getByLabel('How long?', { exact: false }).first()).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(no.getByRole('button', { name: /^Wait/ })).toBeFocused();
   await page.screenshot({ path: testInfo.outputPath('automation-desktop.png'), fullPage: true });
-  await testInfo.attach('automation-layout', {
-    body: JSON.stringify({
-      width: 1440,
-      height: await page.evaluate(() => document.documentElement.scrollHeight),
-      setup: await page.getByRole('navigation', { name: 'Flow setup' }).boundingBox(),
-      status: await flowSwitch.boundingBox(),
-      endings: await canvas.locator('.react-flow__node-end').evaluateAll((elements) => {
-        const rects = elements.map((el) => el.getBoundingClientRect());
-        const x = Math.min(...rects.map((rect) => rect.x));
-        const y = Math.min(...rects.map((rect) => rect.y));
-        return {
-          x,
-          y: y + window.scrollY,
-          width: Math.max(...rects.map((rect) => rect.right)) - x,
-          height: Math.max(...rects.map((rect) => rect.bottom)) - y,
-        };
-      }),
-    }),
-    contentType: 'application/json',
-  });
+
   await page.setViewportSize({ width: 375, height: 900 });
-  await expect(page.getByRole('button', { name: 'List view', exact: true })).toHaveAttribute(
-    'aria-pressed',
-    'true',
-  );
-  await expect(page.getByRole('navigation', { name: 'Flow setup' })).toBeVisible();
+  const [above, below] = [await yes.boundingBox(), await no.boundingBox()];
+  expect(above && below && above.y + above.height <= below.y).toBe(true);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(
     true,
   );
   await page.screenshot({ path: testInfo.outputPath('automation-phone.png'), fullPage: true });
+});
+
+test('a status change email is set up from an idea, tested, turned on and found again', async ({
+  page,
+}) => {
+  await page.goto('/w/getcanadasim/automations');
+  await page.getByRole('button', { name: 'New automation' }).click();
+  await page
+    .getByRole('dialog', { name: 'What do you want to happen?' })
+    .getByRole('button', { name: /^Email the customer when a status changes/ })
+    .click();
+  await expect(page).toHaveURL(/\/automations\/flow_[a-z0-9_]+$/i);
+  const created = page.url();
+  const name = 'Email the customer when a status changes';
+  const status = page.getByRole('region', { name: 'Status' });
+  try {
+    // It opens on the first thing it needs.
+    await expect(status).toContainText('2 things still need you.');
+    await page.getByLabel('From', { exact: true }).selectOption('pending');
+    const to = page.getByLabel('To', { exact: true });
+    await expect(to.locator('option[value="delivered"]')).toHaveCount(0);
+    await to.selectOption('on_hold');
+    await page.getByRole('button', { name: 'Undo', exact: true }).click();
+    await expect(to).not.toHaveValue('on_hold');
+    await page.getByRole('button', { name: 'Redo', exact: true }).click();
+    await expect(to).toHaveValue('on_hold');
+    await status.getByRole('button', { name: 'Show me' }).click();
+    await page.getByLabel('Which email?').selectOption('information_needed');
+    await expect(page.getByText('Saved', { exact: true })).toBeVisible();
+
+    await page.reload();
+    await expect(status).toContainText('Everything is filled in.');
+    await page.getByRole('button', { name: 'Test', exact: true }).click();
+    const testDialog = page.getByRole('dialog', { name: 'Test it' });
+    await expect(testDialog.getByRole('checkbox')).not.toBeChecked();
+    await testDialog.getByRole('button', { name: 'Run the test' }).click();
+    await expect(testDialog.getByText('Would be sent', { exact: true })).toBeVisible();
+    await testDialog.getByRole('button', { name: 'Close', exact: true }).first().click();
+
+    await status.getByRole('button', { name: 'Turn on' }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Turn on' }).click();
+    await expect(status).toContainText('It runs by itself.');
+
+    await page.getByRole('link', { name: 'All automations' }).click();
+    await page.getByRole('button', { name: 'On', exact: true }).click();
+    await expect(page.getByRole('switch', { name })).toHaveAttribute('aria-checked', 'true');
+  } finally {
+    // The serial SIM journey expects only its seven seeded automations.
+    await page.goto(created);
+    await page.getByRole('button', { name: 'More', exact: true }).click();
+    await page.getByRole('menuitem', { name: 'Archive' }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Archive', exact: true }).click();
+    await expect(page).toHaveURL('/w/getcanadasim/automations');
+    await expect(page.getByRole('link', { name: 'Verified follow-up', exact: true })).toBeVisible();
+    await expect(page.getByRole('link', { name, exact: true })).toHaveCount(0);
+  }
+});
+
+test('an email to leads that are not qualified yet is written and changed inside the automation', async ({
+  page,
+}) => {
+  await page.goto('/w/canadawide/automations');
+  await page.getByRole('button', { name: 'New automation' }).click();
+  await page
+    .getByRole('dialog', { name: 'What do you want to happen?' })
+    .getByRole('button', { name: /^Email leads that aren’t qualified yet/ })
+    .click();
+  await expect(page).toHaveURL(/\/automations\/flow_[a-z0-9_]+$/i);
+  const created = page.url();
+  const status = page.getByRole('region', { name: 'Status' });
+  const emailName = `Still interested ${created.slice(-6)}`;
+  try {
+    // Two days and the statuses are filled in; only the email is left, and its card is open.
+    await expect(status).toContainText('One thing still needs you');
+    const steps = page.getByRole('list', { name: 'What this automation does' });
+    await expect(steps).toContainText('2 days');
+    await expect(steps).toContainText(/New or Contacted/);
+
+    await page.getByRole('button', { name: 'Write a new email' }).click();
+    const writer = page.getByRole('dialog', { name: 'Write a new email' });
+    await writer.getByLabel('Name').fill(emailName);
+    await writer.getByLabel('Subject').fill('Still interested, {first name}?');
+    await writer.getByLabel('Message').fill('Hi {first name},\n\nCan we help with anything?');
+    await expect(writer.locator('[data-preview-subject]')).toHaveText('Still interested, Nadia?');
+    await writer.getByRole('button', { name: 'Save and use this email' }).click();
+    await expect(writer).toHaveCount(0);
+    const chosen = page.getByLabel('Which email?');
+    await expect(chosen.locator('option:checked')).toHaveText(emailName);
+    await expect(status).toContainText('Everything is filled in.');
+    await expect(page.getByText('Saved', { exact: true })).toBeVisible();
+
+    await page.reload();
+    await page.getByRole('button', { name: /^Email the customer/ }).click();
+    await expect(chosen.locator('option:checked')).toHaveText(emailName);
+    await page.getByRole('button', { name: 'See or change this email' }).click();
+    const editor = page.getByRole('dialog', { name: emailName });
+    await editor.getByLabel('Subject').fill('Can we help, {first name}?');
+    await editor.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(editor.getByText('Saved.')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(editor).toHaveCount(0);
+
+    await status.getByRole('button', { name: 'Turn on' }).click();
+    const question = page.getByRole('dialog', { name: 'This will email customers' });
+    await expect(question).toContainText(emailName);
+    await page.keyboard.press('Escape');
+  } finally {
+    await page.goto(created);
+    await page.getByRole('button', { name: 'More', exact: true }).click();
+    await page.getByRole('menuitem', { name: 'Archive' }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Archive', exact: true }).click();
+    await expect(page).toHaveURL('/w/canadawide/automations');
+  }
 });

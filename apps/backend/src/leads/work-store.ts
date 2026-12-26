@@ -19,12 +19,8 @@ import {
   leadStageLabel,
   requiredDocumentsFor,
   type AiActionDraft,
-  leadTypeEntry,
   type EmailFillInName,
   type LeadActivity,
-  type LeadAssigneeFilter,
-  type LeadDetail,
-  type LeadPropertyFilter,
   type LeadTaskStatus,
   type PropertyCatalog,
   type TaskAssigneeFilter,
@@ -49,21 +45,10 @@ import {
   isNotNullViolation,
   type PlainTaskSchemaProbe,
 } from './task-schema.js';
-import {
-  iso,
-  selectLeadBoard,
-  selectLeadDetail,
-  selectLeadStats,
-  selectLeadSummary,
-} from './staff-queries.js';
-import {
-  selectLeadWithWork,
-  selectWorkspaceTasks,
-  toLeadActivity,
-  type ActivityRow,
-} from './lead-work-queries.js';
-import { type LeadFilters } from './lead-filters.js';
-import type { Scope, WriteScope } from '../tenant-scope.js';
+import { iso } from './staff-queries.js';
+import { selectWorkspaceTasks, toLeadActivity, type ActivityRow } from './lead-work-queries.js';
+import { LeadReads } from './work-reads.js';
+import { auditActorLabel, entryApp, type Scope, type WriteScope } from '../tenant-scope.js';
 import { cancelLeadWork } from '../automations/records.js';
 import {
   type AiLeadUpdateConfirmOutcome,
@@ -145,74 +130,15 @@ type LeadDatabase = Pick<DatabaseClient, 'withTenantTx'>;
 
 const defaultLeadDatabase: LeadDatabase = { withTenantTx };
 
-export class DatabaseLeadWorkStore implements LeadWorkStore {
+export class DatabaseLeadWorkStore extends LeadReads implements LeadWorkStore {
   constructor(
-    private readonly database: LeadDatabase = defaultLeadDatabase,
+    database: LeadDatabase = defaultLeadDatabase,
     /** What customer mail needs from the deployment: the provider and the hash secret. */
     private readonly emailEnvironment: CustomerEmailEnvironment = customerEmailEnvironmentFromEnv(),
     /** Whether the database takes plain tasks (migration 0038); asked, then cached. */
     private readonly plainTaskSchema: PlainTaskSchemaProbe = new DatabasePlainTaskSchemaProbe(),
-  ) {}
-
-  summary(input: Scope & { dueBy?: string }) {
-    return this.database.withTenantTx(input, (tx) => selectLeadSummary(tx, input.dueBy));
-  }
-
-  stats(input: Scope & { leadType: string; days?: number }) {
-    const lost = leadTypeEntry(input.leadType)?.outcomes?.lost.stages ?? [];
-    return this.database.withTenantTx(input, (tx) =>
-      selectLeadStats(tx, { leadType: input.leadType, days: input.days, lost }),
-    );
-  }
-
-  board(
-    input: Scope & {
-      leadType: string;
-      assignee?: LeadAssigneeFilter;
-      search?: string;
-      where?: readonly LeadPropertyFilter[];
-      catalog: PropertyCatalog;
-    },
-    perStage: number,
   ) {
-    const filters: LeadFilters & { leadType: string } = {
-      workspaceId: input.workspaceId,
-      actorId: input.actorId,
-      leadType: input.leadType,
-      assignee: input.assignee,
-      search: input.search,
-      where: input.where,
-      catalog: input.catalog,
-    };
-    return this.database.withTenantTx(input, (tx) => selectLeadBoard(tx, filters, perStage));
-  }
-
-  getLead(input: Scope & { leadId: string; includeWork: boolean; catalog: PropertyCatalog }) {
-    return this.database.withTenantTx(input, async (tx) => {
-      if (input.includeWork) {
-        return selectLeadWithWork(tx, input.workspaceId, input.leadId, input.catalog);
-      }
-      const detail = await selectLeadDetail(tx, input.workspaceId, input.leadId, input.catalog);
-      if (!detail) return undefined;
-      // Custom values, the order and where it was placed from travel with
-      // contact visibility, as the form does.
-      const {
-        customValues: _customValues,
-        order: _order,
-        submittedFrom: _submittedFrom,
-        ...rest
-      } = detail;
-      const lead: LeadDetail = rest;
-      return {
-        lead,
-        activities: [],
-        tasks: [],
-        related: [],
-        identities: [],
-        documents: [],
-        changeRequest: null,
-      };
-    });
+    super(database);
   }
 
   async updateLead(input: UpdateLeadWorkInput): Promise<UpdateLeadWorkOutcome> {
@@ -879,7 +805,11 @@ export class DatabaseLeadWorkStore implements LeadWorkStore {
           actorId: input.actorId,
           kind: 'note',
           body: input.body,
-          ...(input.creationId ? { data: { viaAi: true } } : {}),
+          ...(input.app
+            ? { data: entryApp(input) }
+            : input.creationId
+              ? { data: { viaAi: true } }
+              : {}),
         })
         .returning(ACTIVITY_RETURNING);
       if (!entry) throw new Error('activity insert did not return a row');
@@ -891,14 +821,14 @@ export class DatabaseLeadWorkStore implements LeadWorkStore {
       await tx.insert(auditEvents).values({
         workspaceId: input.workspaceId,
         actorId: input.actorId,
-        actorLabel: 'staff actor',
+        actorLabel: auditActorLabel(input),
         action: 'lead.note_added',
         entity: 'lead',
         entityId: input.leadId,
         requestId: input.requestId,
         after: {
           activityId: entry.id,
-          ...(input.creationId === undefined ? {} : { aiActionId: input.creationId }),
+          ...(input.creationId === undefined || input.app ? {} : { aiActionId: input.creationId }),
           ...(input.aiCardId === undefined ? {} : { aiCardId: input.aiCardId }),
         },
       });
@@ -940,6 +870,7 @@ export class DatabaseLeadWorkStore implements LeadWorkStore {
         workspaceId: input.workspaceId,
         actorId: input.actorId,
         requestId: input.requestId,
+        ...(input.app ? { app: input.app } : {}),
         leadId: input.leadId,
         title: input.title,
         dueAt: input.dueAt ?? null,

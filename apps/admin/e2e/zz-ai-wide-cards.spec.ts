@@ -419,8 +419,15 @@ test('set quantity, change plan, a form field and a custom property are each one
   await expect(order.locator('dt:text-is("Plan") + dd')).toContainText('Rogers 60GB');
   await expect(order.locator('dt:text-is("Quantity") + dd')).toHaveText('3');
   await expect(order.locator('dt:text-is("Payment status") + dd')).toHaveText('Paid');
-  await expect(page.getByText('Study permit').first()).toBeVisible();
-  await expect(page.getByText('R-100').first()).toBeVisible();
+  // The other sections are dropdowns that start closed.
+  for (const [name, value] of [
+    ['Request', 'Study permit'],
+    ['Custom', 'R-100'],
+  ] as const) {
+    const section = page.getByRole('region', { name, exact: true });
+    await section.getByRole('button', { name, exact: true }).click();
+    await expect(section.getByText(value)).toBeVisible();
+  }
   const timeline = page.getByRole('region', { name: 'Timeline' });
   expect(await timeline.getByText('via Ask AI').count()).toBeGreaterThanOrEqual(4);
   // Clean up the property so later suites see the site as seeded.
@@ -608,11 +615,11 @@ test('the owner can switch an automation off with a card; a member without integ
   expect(await enabledOf(SIM, flow.key)).toBe(false);
   await page.getByRole('button', { name: 'Close Ask AI' }).click();
   await page.goto(`/w/getcanadasim/automations/${flow.key}`);
-  await expect(
-    page.getByRole('switch', { name: 'Verified follow-up', exact: true }),
-  ).toHaveAttribute('aria-checked', 'false');
+  await expect(page.getByRole('region', { name: 'Status' })).toContainText(
+    'It does nothing until you turn it on.',
+  );
 
-  // Sam (Leads role, no integration access): the capabilities and the app offer no such card.
+  // Sam (an Agent, no integration access): the capabilities and the app offer no such card.
   const cardActions = async (bearer: string) =>
     aiCapabilitiesResponseSchema.parse(
       await (
