@@ -38,6 +38,7 @@ import {
 import { type UpdateLeadWorkOutcome } from '../leads/work-types.js';
 import { decideAccess, type StaffAccessSnapshot } from '../staff/authorization.js';
 import type { FireFlowsContext, FireFlowsResult, LiveFlow, RunState } from './engine.js';
+import { sendDataStep } from './send-data.js';
 import { notifyStaffStep } from './staff-notification.js';
 import type { AutomationLead } from './run.js';
 
@@ -82,8 +83,35 @@ export function runActionStep(ctx: StepContext, step: ActionStep): Promise<StepR
     case 'update_lead':
       return updateLeadStep(ctx, step);
     case 'notify_staff':
-      return notifyStaffStep(ctx, step);
+      return notifyStep(ctx, step);
+    case 'send_data':
+      return sendStep(ctx, step);
   }
+}
+
+/** The customer's details go out only while the activator may still see them (`lead.manage`, R5). */
+async function notifyStep(
+  ctx: StepContext,
+  step: Extract<FlowStep, { kind: 'notify_staff' }>,
+): Promise<StepResult> {
+  if (
+    step.includeDetails &&
+    !(await activatorMayChangeLeads(ctx.tx, ctx.fire.workspaceId, ctx.run.flow.activatedBy))
+  ) {
+    return NOT_ALLOWED;
+  }
+  return notifyStaffStep(ctx, step);
+}
+
+/** As `notifyStep`: a lead leaves the CRM only while the activator may still work leads (R5). */
+async function sendStep(
+  ctx: StepContext,
+  step: Extract<FlowStep, { kind: 'send_data' }>,
+): Promise<StepResult> {
+  if (!(await activatorMayChangeLeads(ctx.tx, ctx.fire.workspaceId, ctx.run.flow.activatedBy))) {
+    return NOT_ALLOWED;
+  }
+  return sendDataStep(ctx, step);
 }
 
 const permissionEffectSchema = z.enum(permissionEffects);
@@ -253,6 +281,7 @@ function updateOutcome(outcome: UpdateLeadWorkOutcome, field?: string): StepResu
         detail: outcome.missing.join(','),
       };
     case 'invalid_stage':
+    case 'lead_stage_locked':
       return { outcome: 'skipped', reason: 'stage_unavailable' };
     case 'invalid_field':
       return { outcome: 'skipped', reason: 'invalid_field', detail: field ?? outcome.field };

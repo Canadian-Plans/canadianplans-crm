@@ -47,9 +47,11 @@ the notes below.
 
 ## Migrations
 
-48 tracker rows on 2026-11-21: 0000 to 0049 are applied (rows 1 to 38 were
-checked against their files' hashes on 2026-11-19). **0050 is not applied**
-([below](#0050-not-applied-yet)).
+**On this deployment** 0000 to 0058 are applied, except 0041, which is left
+out on purpose: 58 tracker rows since 2026-12-13. 0059 to 0079 are not applied
+yet; [CANADIAN_PLANS.md](../CANADIAN_PLANS.md) item 7 has their order. In the
+table and the notes below, the dates and tracker counts for 0044 to 0058, and
+every "not applied" about them, are the GT Sales deployment's.
 
 | Migration    | What it adds                                                                                                                                                    | Applied                 |
 | ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------- |
@@ -95,6 +97,21 @@ checked against their files' hashes on 2026-11-19). **0050 is not applied**
 | 0056         | The application rejection email template key                                                                                                                    | 2026-12-13              |
 | 0057         | `app.has_pending_staff_invitation`, `app.staff_has_account` (the /join check and the invitation email)                                                          | 2026-12-13              |
 | 0058         | The `hiring` role (`app.role_name` value)                                                                                                                       | 2026-12-13              |
+| 0059         | `workspace_branding` (a site's CRM accent colour and logo)                                                                                                      | **Not applied**         |
+| 0060         | Branding runtime privileges, FORCE RLS and `app.list_staff_workspace_branding()`                                                                                | **Not applied**         |
+| 0061         | `job_applications_stage_check` allows `interview` and `no_show`                                                                                                 | **Not applied**         |
+| 0062, 0063   | Explicit central admin grants, authorization audits and restricted database routines                                                                            | **Not applied**         |
+| 0064, 0065   | Shared central report settings history and restricted defaults function                                                                                         | **Not applied**         |
+| 0066         | The CanadaWide mirror also copies the Rogers/Fido answer; needs Get Canada Sim migration 0047 first                                                             | **Not applied**         |
+| 0067         | SINs leave the old admin's table: the mirror skips them, and the backend seals then removes the plain ones                                                      | **Not applied**         |
+| 0068, 0069   | `staff_sign_ins` (each staff sign-in, once per Auth session), its record and read functions, and a backfill of the sign-ins Supabase Auth still knows           | **Not applied**         |
+| 0070, 0071   | `staff_photos` (one photo per staff member), its save and list functions, and `staff_profile()`, which the admin asks before it opens                           | **Not applied**         |
+| 0072, 0073   | `automation_connections` (the apps automations send leads to, keys sealed), its runtime privileges and FORCE RLS; the `send_data` step kind                     | **Not applied**         |
+| 0074         | `manager` added to `role_name`; before the backend that uses it                                                                                                 | **Not applied**         |
+| 0075         | members and invitations with the retired `hiring` role get `leads` (Agent); after that backend is live                                                          | **Not applied**         |
+| 0076, 0077   | `app_subscriptions` and `app_keys` (connected apps), their runtime privileges, FORCE RLS and `resolve_app_key`; before or after the backend that uses them      | **Not applied**         |
+| 0078         | Backlog and In review task statuses; apply before the UI and backend release                                                                                    | **Not applied**         |
+| 0079         | `plans.currency` may be CAD or USD; apply before the backend that uses it                                                                                       | **Not applied**         |
 
 "By 2026-11-19" means the migration was found applied when the whole
 database was checked that day. What each migration contains is its SQL file
@@ -191,6 +208,21 @@ all applied, the Drizzle tracker holding rows 1 to 38, each verified against
 its file's SHA-256. 0038 was applied afterwards, with its tracker row (39
 rows), then 0039 (40 rows), then 0040 on 2026-11-20 (41 rows). 0041 is prepared, not
 applied (below).
+
+### 0059 and 0060, not applied yet
+
+Settings → Branding (a site's accent colour and logo in the CRM). They
+depend only on 0058, so they can go in before or after the deploy, in order
+and in one transaction, each with its tracker row (above).
+
+Verify FORCE RLS and the two policies on `app.workspace_branding`, that
+`app_runtime` has SELECT, INSERT and UPDATE on it and EXECUTE on
+`app.list_staff_workspace_branding()`, and that PUBLIC has no EXECUTE.
+Until they are applied every site keeps the default blue with its
+initials, and saving on Settings → Branding answers
+`409 branding_not_ready` with a plain message; nothing else is affected.
+The backend notices the function within five minutes of the apply, without
+a restart.
 
 ### 0054 and 0055 (applied 2026-12-09)
 
@@ -315,10 +347,17 @@ select count(*) from app.leads where status = 'submitted' and submitted_at is nu
 `public.internet_leads` or `public.mobility_leads` under the same id, in the
 same transaction, so the old admin and the mobility ID step keep working. It
 is insert-only and idempotent and a no-op where the legacy tables do not
-exist. The identity functions of 0005 and 0006
+exist. 0066 adds the Rogers/Fido answer; its column in `public.internet_leads`
+(Get Canada Sim migration 0047) must exist before 0066 is applied. The identity functions of 0005 and 0006
 (`app.mirror_canadawide_legacy_identity`,
 `app.canadawide_legacy_identity_applies`) write a mobility lead's identity to
-`public.mobility_id_uploads`. Drop the trigger, its function and both
+`public.mobility_id_uploads`; since 0067 only licence photos, never a SIN. 0067
+also adds `app.canadawide_legacy_sins()` and
+`app.remove_canadawide_legacy_sin(uuid)`, with which the daily `data_retention`
+task seals each plain SIN still there, opens the sealed copy, and only then
+deletes the plain row (`leads/legacy-sins.ts`; logged as `legacy_sins_cleared`,
+counts only). Apply 0067 before or after the backend deploy; the clearing starts
+once both are there. Drop the trigger, its function and all four
 identity functions in a new migration at CanadaWide's staff cutover.
 
 **Get Canada Sim (0041).** An AFTER INSERT OR UPDATE OF status trigger copies
@@ -380,6 +419,15 @@ select pid, now() - state_change as idle_for, left(query, 80)
 from pg_stat_activity where usename = 'app_runtime' and state = 'idle in transaction';
 ```
 
+A second cause, found 2026-12-23: postgres.js sent the next statement before the
+previous one was answered, and Supavisor's transaction mode loses that reply
+([supavisor#1172](https://github.com/supabase/supavisor/issues/1172)). A burst
+of staff requests on a cold pool then left `begin`s open and failed after 31 s;
+Postgres logged `25P03`, and `25001` when the next client got such a connection.
+`NO_PIPELINING` in `packages/db/src/index.ts` prevents it and depends on
+`patches/postgres@3.4.9.patch`. When upgrading postgres.js, keep
+`no-pipelining.integration.test.ts` green; it checks this on the wire.
+
 ## Set or rotate the runtime password
 
 ```sql
@@ -401,12 +449,17 @@ insert into app.permissions (workspace_id, name)
   select id, p from app.workspaces, unnest(enum_range(null::app.permission_name)) as p where slug = '<slug>';
 ```
 
+Then run [website-plan-fields.sql](../../packages/db/sql/website-plan-fields.sql)
+with the same slug: it gives the site's plans the "Website" fields every website
+reads ([website-plans.md](website-plans.md)).
+
 Then invite the first owner from the admin (or insert a pending membership
 with the `owner` role) and create the site's key under Settings →
 Integrations, with the lead types the website sends.
 
 Add the site's id to the scheduler entry's `workspaceIds` in
-`MACHINE_REGISTRY_JSON` (docs/ENV.md) and redeploy the backend. Without it the
+`MACHINE_REGISTRY_JSON`, or to `SCHEDULER_EXTRA_WORKSPACE_IDS` (docs/ENV.md),
+and redeploy the backend. Without it the
 site's automation waits and time triggers never run; the scheduler logs
 `automation_site_unscheduled` and alerts the owner once its work is two ticks
 overdue, and its flows show "running late".
@@ -424,3 +477,52 @@ DB_SEED_ALLOW_SYNTHETIC=1 MIGRATION_DATABASE_URL=postgres://postgres@localhost:5
 Integration suites need `TEST_MIGRATION_DATABASE_URL` (same URL) and
 `DB_TEST_ALLOW_DESTRUCTIVE=1`; they set `app_runtime`'s password to a fixed
 CI value on that database, which is why the name must end in `_test`.
+
+## 0074 and 0075 three staff roles
+
+Not applied here yet. 0074 only adds the enum value `manager`; the running backend ignores it. Apply it, on its own, before deploying the backend that offers Manager: until then inviting a manager fails.
+
+0075 gives every member and invitation with the `hiring` role the `leads` role (shown as Agent) and takes `hiring` away. Apply it after that backend is live: the older one does not let `leads` open Hiring. Safe to run twice. Check that no one holds a retired role:
+
+```sql
+select w.slug, r.name, count(*)
+from app.membership_roles mr
+join app.roles r on r.id = mr.role_id and r.workspace_id = mr.workspace_id
+join app.workspaces w on w.id = mr.workspace_id
+group by 1, 2 order by 1, 2;
+```
+
+To undo: revert the backend, then give those members `hiring` again under Settings → Team.
+
+## 0070 and 0071 staff photos
+
+Apply both files in order, in one transaction, as the migration owner. Additive: the running backend does not use them, and a newer backend without them sends no `profile`, so the admin asks nobody for a name or photo (`staff/profile-store.ts` asks the catalogue, again every five minutes while absent). Once applied, everyone without a name or photo is asked for it the next time they open the admin. Verify FORCE RLS, `backup_reader` SELECT, no `app_runtime` table privileges, and execute only on `app.set_staff_photo(text, uuid)`, `app.list_staff_photos()` and `app.staff_profile()`.
+
+## 0068 and 0069 staff sign-ins
+
+Apply both files in order, in one transaction, as the migration owner. Additive: the running backend does not use them, and a newer backend without them records nothing and shows no logins (`staff/sign-ins.ts` asks the catalogue, again every five minutes while absent). 0069 ends with a one-time backfill from `auth.sessions`; Supabase Auth drops a session at sign-out, so older history is partial. Verify FORCE RLS, `backup_reader` SELECT, no `app_runtime` table privileges, and execute only on `app.record_staff_sign_in(uuid)` and `app.central_staff_sign_ins(uuid, bigint, uuid, integer)`.
+
+## 0062 and 0063 central admin authorization
+
+Apply both files in order using the same migration owner. Confirm the usual migration prerequisites and tracker entries first. Both changes are additive. An older backend can run with both migrations installed. A newer backend with the migrations absent fails closed on the central session endpoint and continues to serve existing site routes. An empty grant table denies all central access.
+
+After migration, verify that both tables force RLS and that `app_runtime` has no table access. It should have execute only on `app.central_admin_grant_status()` and `app.record_central_admin_decision(uuid,text,text,uuid)` within this feature. `backup_reader` should have read access to both tables and no grant-management access. In a disposable deployment, verify the session endpoint returns 403 before provisioning, 200 after provisioning and 403 again immediately after revocation with the same bearer token. Confirm the corresponding audit events through the migration-owner connection.
+
+Only the migration owner runs the following procedure after release and operator approval. Verify the subject's Supabase UUID in the intended deployment through the Auth dashboard. Verify the provisioner's own UUID and use a dedicated change request UUID for each operation. Use `true` to provision or `false` to revoke. The function atomically records a grant change and returns `true`. It returns `false` for a repeat operation with no state change.
+
+```sql
+select app.set_central_admin_grant(
+  '<subject Supabase UUID>'::uuid,
+  '<provisioner Supabase UUID>'::uuid,
+  '<change request UUID>'::uuid,
+  true
+);
+```
+
+To disable access, revoke each active grant using the same procedure with `false`. Verify denial using the same session and correlate its `x-request-id` with the audit event. Roll back the backend version if needed and leave both tables and their history in place. Reapply the approved authorization configuration explicitly on any subsequent rollout.
+
+## 0064 and 0065 shared report defaults
+
+Apply the generated table migration and its runtime companion together, in order, after 0062 and 0063. Confirm the tracker entries and table owner. Verify FORCE RLS, backup reader SELECT and no direct app_runtime table privileges. The sole runtime interface is app.central_report_defaults(uuid, integer, integer, text). A missing function causes the settings endpoint to fail closed. Keep the previous admin deployed until the API and both migrations are ready.
+
+With an explicitly authorized staging operator, verify the initial 30-day window and all statuses on an empty table. Save 7 days and Submitted, confirm another central operator sees the new revision, and verify that a write using the old revision returns 409. Restore the previous values by saving a fresh revision. Check the actor and request UUID in app.central_report_settings against the central audit. For rollback, restore the previous admin and backend in order and keep the table, its revisions and the access controls intact. No site-level setting needs restoration.

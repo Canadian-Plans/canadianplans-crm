@@ -28,6 +28,11 @@ import {
 import { isConnectionLevelError, logRequestError } from '../http/logger.js';
 import { sendStaffAuthError } from '../http/staff-errors.js';
 import { sensitiveFieldsKey } from '../crypto/cipher.js';
+import { DatabaseConnectedAppStore, type ConnectedAppStore } from '../apps/keys.js';
+import { DatabaseConnectionStore, type ConnectionStore } from '../automations/connection-store.js';
+import { staffNotificationEnvironmentFromEnv } from '../automations/staff-notification.js';
+import { createAutomationConnectionRoutes } from './automation-connections.js';
+import { createConnectedAppRoutes } from './connected-apps.js';
 import { DatabaseFlowStore, type FlowStore } from '../automations/flow-store.js';
 import {
   customerEmailEnvironmentFromEnv,
@@ -36,6 +41,8 @@ import {
 } from '../email/senders.js';
 import type { ChangeRequestService } from '../tracking/change-requests.js';
 import { DatabaseEmailSettingsStore, type EmailSettingsStore } from '../email/settings-store.js';
+import { DatabaseBrandingStore, type BrandingStore } from '../branding/store.js';
+import { createBrandingRoutes } from './branding.js';
 import { DatabaseIdentityStore, type IdentityStore } from '../leads/identity-store.js';
 import { DatabaseLeadExportStore, type LeadExportStore } from '../leads/export/store.js';
 import { DatabaseLeadStore, type LeadStore } from '../leads/store.js';
@@ -74,16 +81,24 @@ import { loadAiAssistantConfig, type AiAssistantConfig } from '../ai/config.js';
 import { createGatewayEngine, type AssistantEngine } from '../ai/engine.js';
 import { DatabaseAiReadService, type AiReadService } from '../ai/read-service.js';
 import { DatabaseAiSiteContextStore, type AiSiteContextStore } from '../ai/site-context.js';
+import { DatabaseStaffProfileStore, type StaffProfileStore } from '../staff/profile-store.js';
+import { recordStaffSignIn } from '../staff/sign-ins.js';
 import { canSeeContacts, session, type StaffRouteContext } from './staff-context.js';
 import { createStaffFileRoutes } from './staff-files.js';
 import { createStaffLeadRoutes } from './staff-leads.js';
 import { createStaffSiteRoutes } from './staff-site.js';
+import type { CentralAdminStore } from '../central-admin/authorization.js';
+import { DatabaseCentralAdminStore } from '../central-admin/store.js';
+import { createCentralAdminRouter } from './central-admin.js';
 
 export interface StaffRouteDependencies {
   sessionVerifier: StaffSessionVerifier;
   /** Per-IP limit applied before any session check; omitted in route tests. */
   rateLimit?: StaffRateLimit;
   store: StaffStore;
+  /** Staff names and photos; absent, the admin asks nobody for theirs. */
+  profileStore?: StaffProfileStore;
+  centralAdminStore?: CentralAdminStore;
   /** Pending invitations for owners; omitted in route tests that do not reach them. */
   invitationStore?: StaffInvitationStore;
   credentialStore: WebsiteCredentialStore;
@@ -120,6 +135,10 @@ export interface StaffRouteDependencies {
   analyticsStore?: AnalyticsStore;
   /** The site's automation flows, their versions and runs; omitted in route tests that do not reach them. */
   flowStore?: FlowStore;
+  /** The apps automations send leads to; the database store when absent. */
+  connectionStore?: ConnectionStore;
+  /** What connected apps are told, and their keys; by default the database's. */
+  connectedAppStore?: ConnectedAppStore;
   /** Documents → review queue; the database store when absent. */
   documentReviewQueue?: DocumentReviewQueueStore;
   mailbox?: MailboxStore;
@@ -127,6 +146,8 @@ export interface StaffRouteDependencies {
   replyAddressing?: ReplyAddressing;
   /** The site's email settings and templates; omitted in route tests that do not reach them. */
   emailSettingsStore?: EmailSettingsStore;
+  /** Settings → Branding; the database store when absent. */
+  brandingStore?: BrandingStore;
   /** The transaction runner the test mail is composed and queued in; the database's by default. */
   withTenantTx?: DatabaseClient['withTenantTx'];
   /** Decides customers' change requests; `createApp` supplies the tracking one when omitted. */
@@ -179,6 +200,7 @@ export function createDefaultStaffRouteDependencies(): StaffRouteDependencies {
     sessionVerifier: defaultStaffSessionVerifier(),
     rateLimit: rateLimitHit,
     store: new DatabaseStaffStore(),
+    profileStore: new DatabaseStaffProfileStore(),
     invitationStore: new DatabaseStaffStore(),
     credentialStore: new DatabaseWebsiteCredentialStore(),
     leadStore: new DatabaseLeadStore(),
@@ -353,15 +375,42 @@ export function createStaffRouter(dependencies: StaffRouteDependencies): Router 
     return { actor, decision };
   }
 
+  const ai = dependencies.ai ?? {
+    config: loadAiAssistantConfig(),
+    siteContext: new DatabaseAiSiteContextStore(),
+  };
+  router.use(
+    '/central',
+    createCentralAdminRouter({
+      ai: { config: ai.config, ...(ai.models ? { models: ai.models } : {}) },
+      grants: dependencies.centralAdminStore ?? new DatabaseCentralAdminStore(),
+      access: dependencies.store,
+      reportFailure,
+    }),
+  );
+
   router.get('/workspaces', async (req, res) => {
     try {
       const actor = session(req);
-      const workspaces = await dependencies.store.bootstrapStaff({
-        actorId: actor.actorId,
-        verifiedEmail: actor.verifiedEmail,
-        requestId: req.id,
-      });
-      res.json({ workspaces, requestId: req.id });
+      const [workspaces, profile] = await Promise.all([
+        dependencies.store.bootstrapStaff({
+          actorId: actor.actorId,
+          verifiedEmail: actor.verifiedEmail,
+          requestId: req.id,
+        }),
+        // A profile that could not be read must not keep anyone out.
+        dependencies.profileStore?.profile(actor.actorId).catch((error: unknown) => {
+          reportFailure(req, error);
+          return undefined;
+        }),
+      ]);
+      res.json({ workspaces, ...(profile ? { profile } : {}), requestId: req.id });
+      // The admin asks for this list first after every sign-in. Not awaited:
+      // a sign-in that could not be recorded must not keep anyone out.
+      if (actor.sessionId && workspaces.length > 0)
+        recordStaffSignIn(actor.actorId, actor.sessionId).catch((error: unknown) =>
+          reportFailure(req, error),
+        );
     } catch (error) {
       reportFailure(req, error);
       sendStaffAuthError(res, req.id, 'internal_error', 500);
@@ -405,7 +454,21 @@ export function createStaffRouter(dependencies: StaffRouteDependencies): Router 
     }
   });
 
-  /** The caller's own display name, on every site they actively belong to. */
+  router.get('/photos', async (req, res) => {
+    try {
+      const { actorId } = session(req);
+      const photos = (await dependencies.profileStore?.photos(actorId)) ?? [];
+      res.json({
+        photos: photos.map((entry) => ({ ...entry, isSelf: entry.actorId === actorId })),
+        requestId: req.id,
+      });
+    } catch (error) {
+      reportFailure(req, error);
+      sendStaffAuthError(res, req.id, 'internal_error', 500);
+    }
+  });
+
+  /** The caller's own display name and photo, on every site they actively belong to. */
   router.patch('/profile', async (req, res) => {
     const body = updateStaffProfileRequestSchema.safeParse(req.body);
     if (!body.success) {
@@ -414,12 +477,26 @@ export function createStaffRouter(dependencies: StaffRouteDependencies): Router 
     }
     try {
       const actor = session(req);
-      const memberships = await dependencies.store.setDisplayName({
-        actorId: actor.actorId,
-        displayName: body.data.displayName,
+      const { displayName, photo } = body.data;
+      if (photo !== undefined)
+        await dependencies.profileStore?.setPhoto({
+          actorId: actor.actorId,
+          photo,
+          requestId: req.id,
+        });
+      const memberships =
+        displayName === undefined
+          ? 0
+          : await dependencies.store.setDisplayName({
+              actorId: actor.actorId,
+              displayName,
+              requestId: req.id,
+            });
+      res.json({
+        ...(displayName === undefined ? {} : { displayName }),
+        memberships,
         requestId: req.id,
       });
-      res.json({ displayName: body.data.displayName, memberships, requestId: req.id });
     } catch (error) {
       reportFailure(req, error);
       sendStaffAuthError(res, req.id, 'internal_error', 500);
@@ -440,6 +517,14 @@ export function createStaffRouter(dependencies: StaffRouteDependencies): Router 
   router.use(createStaffFileRoutes(context));
 
   router.use(createPropertyRoutes({ store: propertyStore, decide, reportFailure }));
+
+  router.use(
+    createBrandingRoutes({
+      store: dependencies.brandingStore ?? new DatabaseBrandingStore(),
+      decide,
+      reportFailure,
+    }),
+  );
 
   router.use(
     createEmailSettingsRoutes({
@@ -502,6 +587,24 @@ export function createStaffRouter(dependencies: StaffRouteDependencies): Router 
   );
 
   router.use(
+    createAutomationConnectionRoutes({
+      store: dependencies.connectionStore ?? new DatabaseConnectionStore(),
+      adminOrigin: staffNotificationEnvironmentFromEnv().adminOrigin,
+      decide,
+      reportFailure,
+      ...(dependencies.rateLimit === undefined ? {} : { rateLimit: dependencies.rateLimit }),
+    }),
+  );
+
+  router.use(
+    createConnectedAppRoutes({
+      store: dependencies.connectedAppStore ?? new DatabaseConnectedAppStore(),
+      decide,
+      reportFailure,
+    }),
+  );
+
+  router.use(
     createAutomationRoutes({
       store: dependencies.flowStore ?? unconfiguredFlowStore,
       customerEmail: dependencies.customerEmail,
@@ -523,10 +626,6 @@ export function createStaffRouter(dependencies: StaffRouteDependencies): Router 
     }),
   );
 
-  const ai = dependencies.ai ?? {
-    config: loadAiAssistantConfig(),
-    siteContext: new DatabaseAiSiteContextStore(),
-  };
   router.use(
     createAiAssistantRoutes({
       flows: dependencies.flowStore ?? unconfiguredFlowStore,

@@ -3,7 +3,7 @@
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { useEffect, useState } from 'react';
-import { LogOutIcon, UserRoundIcon } from 'lucide-react';
+import { LogOutIcon, UserRoundIcon, XIcon } from 'lucide-react';
 import {
   Button,
   Sidebar,
@@ -20,10 +20,11 @@ import {
 } from '@canadian-plans/ui';
 
 import { getLeadsSummary } from '../lib/api';
-import { STAFF_DISPLAY_NAME_CHANGED, initials } from '../lib/people';
+import { STAFF_DISPLAY_NAME_CHANGED } from '../lib/people';
 import { useLeadWorkspace } from './leads/use-lead-workspace';
 import { useAskAiPageAvailable } from './ai/chat-nav';
 import { mainNavGroups, navAccess } from './nav-items';
+import { StaffAvatar, useStaffPhotos } from './staff-photos';
 import { useStaffSession } from './staff-session-provider';
 import { WorkspaceSwitcher } from './workspace-switcher';
 
@@ -55,11 +56,12 @@ function useUnopenedLeads(workspace: string, pathname: string): number | undefin
 
 export function AppSidebar({ workspace }: { workspace: string }) {
   const pathname = usePathname();
-  const { workspaces, email, signOut } = useStaffSession();
+  const { workspaces, email, signOut, accessToken } = useStaffSession();
   const currentWorkspace = workspaces.find((site) => site.slug === workspace);
   const { members, reloadMembers } = useLeadWorkspace(workspace);
   const displayName = members.find((member) => member.isSelf)?.displayName;
   const name = displayName || 'Staff account';
+  const { own: ownPhoto } = useStaffPhotos();
   useEffect(() => {
     const refresh = () => void reloadMembers();
     window.addEventListener(STAFF_DISPLAY_NAME_CHANGED, refresh);
@@ -81,21 +83,36 @@ export function AppSidebar({ workspace }: { workspace: string }) {
       : undefined;
 
   return (
-    <Sidebar collapsible="icon" className="crm-sidebar">
-      <SidebarHeader>
-        {currentWorkspace ? (
-          <WorkspaceSwitcher
-            currentWorkspace={currentWorkspace}
-            currentSection={pathname.split('/')[3] ?? 'leads'}
-            workspaces={workspaces}
-            onSelect={() => {
-              if (isMobile) setOpenMobile(false);
-            }}
-          />
-        ) : null}
+    <Sidebar variant="inset" collapsible="icon" className="crm-sidebar">
+      <SidebarHeader className="crm-side-header">
+        <div className="flex min-w-0 items-center gap-2">
+          {currentWorkspace ? (
+            <WorkspaceSwitcher
+              accessToken={accessToken}
+              currentWorkspace={currentWorkspace}
+              currentSection={pathname.split('/')[3] ?? 'leads'}
+              workspaces={workspaces}
+              onSelect={() => {
+                if (isMobile) setOpenMobile(false);
+              }}
+            />
+          ) : null}
+          {isMobile ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="size-8 shrink-0"
+              aria-label="Close navigation"
+              onClick={() => setOpenMobile(false)}
+            >
+              <XIcon aria-hidden="true" />
+            </Button>
+          ) : null}
+        </div>
       </SidebarHeader>
-      <SidebarContent>
-        <nav aria-label="Site navigation" className="flex flex-col gap-0">
+      <SidebarContent className="crm-side-content">
+        <nav aria-label="Site navigation" className="crm-side-nav">
           {groups.map((group) => {
             const headingId = `sidebar-group-${group.id}`;
             return (
@@ -118,7 +135,7 @@ export function AppSidebar({ workspace }: { workspace: string }) {
                       return (
                         <SidebarMenuItem key={section}>
                           <SidebarMenuButton
-                            className="h-8"
+                            className="crm-side-link"
                             asChild
                             isActive={isActive}
                             tooltip={label}
@@ -154,16 +171,16 @@ export function AppSidebar({ workspace }: { workspace: string }) {
           })}
         </nav>
       </SidebarContent>
-      <SidebarFooter className="p-3 group-data-[collapsible=icon]:p-2">
+      <SidebarFooter className="crm-side-footer">
         <div className="flex min-w-0 items-center gap-2 rounded-lg px-1 py-1 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0">
-          <span
-            aria-hidden="true"
-            className="flex size-8 shrink-0 items-center justify-center rounded-full bg-muted text-xs font-medium group-data-[collapsible=icon]:hidden"
-          >
-            {displayName ? initials(displayName) : <UserRoundIcon className="size-4" />}
-          </span>
+          <StaffAvatar
+            name={name}
+            photo={ownPhoto}
+            className="size-8 shrink-0 group-data-[collapsible=icon]:hidden"
+            {...(displayName ? {} : { fallback: <UserRoundIcon className="size-4" /> })}
+          />
           <div className="min-w-0 flex-1 group-data-[collapsible=icon]:hidden">
-            <p title={name} className="truncate text-sm font-medium">
+            <p title={name} className="truncate text-[13px] font-medium">
               {name}
             </p>
             {email ? (

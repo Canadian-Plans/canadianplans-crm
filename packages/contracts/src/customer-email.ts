@@ -99,6 +99,8 @@ export const NON_LEAD_TEMPLATES: readonly CustomerEmailTemplate[] = [
 export const EMAIL_FILL_IN_KEYS = [
   'first name',
   'last name',
+  'full name',
+  'address',
   'site name',
   'plan',
   'price',
@@ -145,6 +147,12 @@ export const emailFillIns: readonly EmailFillIn[] = [
     templates: [...ORDER_TEMPLATES, ...APPLICATION_EMAIL_TEMPLATES],
   },
   { key: 'last name', hint: 'The customer’s last name', templates: ORDER_DETAIL_TEMPLATES },
+  { key: 'full name', hint: 'The customer’s whole name', templates: ORDER_DETAIL_TEMPLATES },
+  {
+    key: 'address',
+    hint: 'The order’s street address, with the apartment, city and postal or ZIP code',
+    templates: ORDER_DETAIL_TEMPLATES,
+  },
   { key: 'site name', hint: 'The site’s name, as its emails sign', templates: ALL_TEMPLATES },
   { key: 'plan', hint: 'The name of the plan ordered', templates: ORDER_DETAIL_TEMPLATES },
   { key: 'price', hint: 'The plan’s price, such as $40.00', templates: ORDER_DETAIL_TEMPLATES },
@@ -278,6 +286,8 @@ export const customerEmailJobPayloadSchema = z
       })
       .strict(),
     test: z.literal(true).optional(),
+    /** A follow-up's one-click unsubscribe address, already in the rendered mail; absent for other mail. */
+    unsubscribeUrl: httpsUrlSchema.optional(),
   })
   .strict();
 export type CustomerEmailJobPayload = z.infer<typeof customerEmailJobPayloadSchema>;
@@ -310,19 +320,24 @@ export const trackingCodeScrubbedPayloadSchema = z.object({ challengeId: z.uuid(
 export type TrackingCodeScrubbedPayload = z.infer<typeof trackingCodeScrubbedPayloadSchema>;
 
 /**
- * The outbox job that mails a staff member a flow's notification (`notify_staff`):
- * a link to the lead and the flow's name, nothing about the customer (O3).
+ * The outbox job that mails one recipient a flow's notification (`notify_staff`):
+ * a link to the lead and the flow's name, and what the customer submitted only
+ * when the step asks for it (O3).
  */
 export const STAFF_NOTIFICATION_JOB_TYPE = 'staff_notification_email';
 
 /**
- * The payload of a `staff_notification_email` job. It carries no address
- * (P8): the handler reads the member's notification address when it sends,
- * and skips when the member or the address is gone.
+ * The payload of a `staff_notification_email` job. For a member it carries no
+ * address (P8): the handler reads the member's notification address when it
+ * sends, and skips when the member or the address is gone. For an address the
+ * step names it carries `toAddress`, removed once the mail is sent. It never
+ * carries a customer detail: `includeDetails` has the handler read the lead.
  */
 export const staffNotificationJobPayloadSchema = z
   .object({
-    actorId: z.uuid(),
+    actorId: z.uuid().optional(),
+    toAddress: z.email().optional(),
+    includeDetails: z.literal(true).optional(),
     flowKey: automationKeySchema,
     flowName: z.string().min(1).max(80),
     siteName: z.string().min(1).max(100),
@@ -330,7 +345,10 @@ export const staffNotificationJobPayloadSchema = z
     leadPath: z.string().regex(/^\/w\/[a-z0-9-]{1,64}\/leads\/[0-9a-f-]{36}$/),
     note: z.string().max(300),
   })
-  .strict();
+  .strict()
+  .refine((payload) => (payload.actorId === undefined) !== (payload.toAddress === undefined), {
+    message: 'a member or an address, never both',
+  });
 export type StaffNotificationJobPayload = z.infer<typeof staffNotificationJobPayloadSchema>;
 
 /**
@@ -351,6 +369,8 @@ export const staffInvitationJobPayloadSchema = z
     membershipId: z.uuid(),
     toAddress: z.email(),
     siteName: z.string().min(1).max(100),
+    /** Every site the email covers, when it is more than `siteName`. */
+    siteNames: z.array(z.string().min(1).max(100)).min(2).max(32).optional(),
     roles: z.array(z.string().min(1).max(40)).min(1).max(10),
     inviterName: z.string().min(1).max(80).nullable(),
     hasAccount: z.boolean(),

@@ -414,6 +414,153 @@
       "when": 1797172260277,
       "tag": "0058_hiring_role",
       "breakpoints": true
+    },
+    {
+      "idx": 59,
+      "version": "7",
+      "when": 1797501589213,
+      "tag": "0059_workspace_branding",
+      "breakpoints": true
+    },
+    {
+      "idx": 60,
+      "version": "7",
+      "when": 1797501594216,
+      "tag": "0060_workspace_branding_runtime",
+      "breakpoints": true
+    },
+    {
+      "idx": 61,
+      "version": "7",
+      "when": 1797764598081,
+      "tag": "0061_hiring_interview_stages",
+      "breakpoints": true
+    },
+    {
+      "idx": 62,
+      "version": "7",
+      "when": 1797788296276,
+      "tag": "0062_central_admin",
+      "breakpoints": true
+    },
+    {
+      "idx": 63,
+      "version": "7",
+      "when": 1797788299567,
+      "tag": "0063_central_admin_runtime",
+      "breakpoints": true
+    },
+    {
+      "idx": 64,
+      "version": "7",
+      "when": 1797799551435,
+      "tag": "0064_central_report_settings",
+      "breakpoints": true
+    },
+    {
+      "idx": 65,
+      "version": "7",
+      "when": 1797799554406,
+      "tag": "0065_central_report_settings_runtime",
+      "breakpoints": true
+    },
+    {
+      "idx": 66,
+      "version": "7",
+      "when": 1797930221107,
+      "tag": "0066_canadawide_mirror_rogers_fido",
+      "breakpoints": true
+    },
+    {
+      "idx": 67,
+      "version": "7",
+      "when": 1797966337089,
+      "tag": "0067_legacy_plain_sins",
+      "breakpoints": true
+    },
+    {
+      "idx": 68,
+      "version": "7",
+      "when": 1798080309575,
+      "tag": "0068_staff_sign_ins",
+      "breakpoints": true
+    },
+    {
+      "idx": 69,
+      "version": "7",
+      "when": 1798080310565,
+      "tag": "0069_staff_sign_ins_runtime",
+      "breakpoints": true
+    },
+    {
+      "idx": 70,
+      "version": "7",
+      "when": 1798081388275,
+      "tag": "0070_staff_photos",
+      "breakpoints": true
+    },
+    {
+      "idx": 71,
+      "version": "7",
+      "when": 1798081389768,
+      "tag": "0071_staff_photos_runtime",
+      "breakpoints": true
+    },
+    {
+      "idx": 72,
+      "version": "7",
+      "when": 1798094909426,
+      "tag": "0072_automation_connections",
+      "breakpoints": true
+    },
+    {
+      "idx": 73,
+      "version": "7",
+      "when": 1798094910953,
+      "tag": "0073_automation_connections_runtime",
+      "breakpoints": true
+    },
+    {
+      "idx": 74,
+      "version": "7",
+      "when": 1798097307532,
+      "tag": "0074_manager_role",
+      "breakpoints": true
+    },
+    {
+      "idx": 75,
+      "version": "7",
+      "when": 1798097308318,
+      "tag": "0075_agents_from_hiring",
+      "breakpoints": true
+    },
+    {
+      "idx": 76,
+      "version": "7",
+      "when": 1798173170520,
+      "tag": "0076_connected_apps",
+      "breakpoints": true
+    },
+    {
+      "idx": 77,
+      "version": "7",
+      "when": 1798173172001,
+      "tag": "0077_connected_apps_runtime",
+      "breakpoints": true
+    },
+    {
+      "idx": 78,
+      "version": "7",
+      "when": 1798188276602,
+      "tag": "0078_task_board_stages",
+      "breakpoints": true
+    },
+    {
+      "idx": 79,
+      "version": "7",
+      "when": 1798223157225,
+      "tag": "0079_plan_currency",
+      "breakpoints": true
     }
   ]
 }

@@ -42,7 +42,9 @@ import {
   todayDay,
 } from '../../lib/dates';
 import { describeError } from '../../lib/error-text';
-import { memberName, initials } from '../../lib/people';
+import { memberName } from '../../lib/people';
+import { StaffAvatar } from '../staff-photos';
+import { Kbd } from '../affect/kbd-clean';
 import { leadDisplayName } from '../leads/lead-display';
 
 /** The lead a task can belong to, as the lists carry it. */
@@ -83,7 +85,7 @@ function Chip({
       aria-label={`${property}: ${value || 'none'}`}
       {...props}
       className={cn(
-        'inline-flex h-8 max-w-full min-w-0 items-center gap-1.5 rounded-md border bg-background px-2.5 text-xs font-medium outline-none hover:bg-accent focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 data-[state=open]:bg-accent dark:bg-input/30',
+        'inline-flex h-8 max-w-full min-w-0 items-center gap-1.5 rounded-md border bg-card px-2.5 text-[13px] font-medium outline-none hover:bg-accent focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 data-[state=open]:bg-accent dark:bg-input/30',
         !value && 'text-muted-foreground',
         tone === 'late' && 'border-rose-500/40 text-rose-700 dark:text-rose-300',
         className,
@@ -95,14 +97,14 @@ function Chip({
   );
 }
 
-function Avatar({ name }: { name: string }) {
+function Avatar({ member }: { member: AssignableMember }) {
   return (
-    <span
-      aria-hidden="true"
-      className="inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-accent text-[9px] font-semibold text-accent-foreground"
-    >
-      {initials(name)}
-    </span>
+    <StaffAvatar
+      name={memberName(member)}
+      actorId={member.actorId}
+      className="size-5 shrink-0"
+      fallbackClassName="bg-accent text-[9px] font-semibold text-accent-foreground"
+    />
   );
 }
 
@@ -233,7 +235,7 @@ function AssigneePicker({
             value: 'self',
             label: 'Me',
             keywords: memberName(self),
-            icon: <Avatar name={memberName(self)} />,
+            icon: <Avatar member={self} />,
           },
         ]
       : []),
@@ -242,7 +244,7 @@ function AssigneePicker({
       .map((member) => ({
         value: member.actorId,
         label: memberName(member),
-        icon: <Avatar name={memberName(member)} />,
+        icon: <Avatar member={member} />,
       })),
     {
       value: 'none',
@@ -265,7 +267,7 @@ function AssigneePicker({
             value === 'none' || !chosen ? (
               <UserIcon className="size-3.5 shrink-0" aria-hidden="true" />
             ) : (
-              <Avatar name={memberName(chosen)} />
+              <Avatar member={chosen} />
             )
           }
         />
@@ -529,13 +531,13 @@ export function TaskComposer({
         {searchLeads ? (
           <LeadPicker lead={lead} search={search} onChange={setLead} title={titleRef} />
         ) : null}
-        <div className="ml-auto flex items-center gap-2">
+        <div className="flex w-full items-center justify-end gap-2 sm:ml-auto sm:w-auto">
           {onCancel ? (
             <Button type="button" variant="ghost" size="sm" onClick={onCancel}>
               Cancel
-              <kbd className="hidden rounded border px-1 font-sans text-[10px] text-muted-foreground sm:inline">
-                Esc
-              </kbd>
+              <span className="hidden sm:inline-flex">
+                <Kbd keys="esc" aria-hidden="true" />
+              </span>
             </Button>
           ) : null}
           <Button type="submit" size="sm" disabled={!ready}>

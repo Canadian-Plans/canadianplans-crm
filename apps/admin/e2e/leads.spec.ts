@@ -37,6 +37,11 @@ function trackErrors(page: Page): string[] {
   return errors;
 }
 
+/** Opens a dropdown section of the lead record, which starts closed. */
+async function openSection(section: Locator) {
+  await section.getByRole('button', { expanded: false }).click();
+}
+
 /** Icon menus retain their contents while a setting changes. */
 async function openInboxMenu(page: Page, name: 'Filters' | 'View options' | 'Saved views') {
   // The Filters button says how many filters are applied: "Filters, 2 applied".
@@ -46,6 +51,110 @@ async function openInboxMenu(page: Page, name: 'Filters' | 'View options' | 'Sav
   });
   if ((await button.getAttribute('aria-expanded')) !== 'true') await button.click();
 }
+
+test('a click opens the panel at once, with one loading bar, whatever the page server does', async ({
+  page,
+}) => {
+  await page.goto('/w/canadawide/leads?type=internet');
+  const row = page.getByRole('link', { name: 'Avery Example', exact: true });
+  await expect(row).toBeVisible();
+  const bar = page.getByTestId('top-loading-bar');
+  await expect(bar).toHaveAttribute('data-phase', 'idle');
+
+  // The admin's own server never answers a page request, and the backend is
+  // as far away as in production.
+  let inboxRequests = 0;
+  await page.route(
+    (url) => url.searchParams.has('_rsc'),
+    (route) => {
+      // "Open full page" reads its own page ahead, which is fine: only the inbox's own counts.
+      if (new URL(route.request().url()).pathname.endsWith('/leads')) inboxRequests++;
+    },
+  );
+  await page.route(/\/leads\/[0-9a-f-]{36}(\/opened)?$/, async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    if (route.request().method() !== 'GET') return route.continue();
+    // Always a lead nobody has opened, so opening it is recorded too: an
+    // earlier spec file, or a retry, may already have opened this one.
+    const response = await route.fetch();
+    const record: { lead: Record<string, unknown> } = await response.json();
+    await route.fulfill({
+      response,
+      json: { ...record, lead: { ...record.lead, isNew: true } },
+    });
+  });
+  const opened = page.waitForResponse(/\/opened$/);
+  await bar.evaluate((element) => {
+    const phases: string[] = [];
+    Object.assign(window, { barPhases: phases });
+    new MutationObserver(() => phases.push(element.getAttribute('data-phase') ?? '')).observe(
+      element,
+      { attributes: true, attributeFilter: ['data-phase'] },
+    );
+  });
+
+  // The row's date, not the name: the whole row opens the lead. The first cell is its checkbox.
+  await page
+    .getByRole('row', { name: /Avery Example/ })
+    .getByRole('cell')
+    .nth(1)
+    .click();
+  const panel = page.getByRole('complementary', { name: 'Lead', exact: true });
+  await expect(panel).toBeVisible({ timeout: 500 });
+  await expect(page).toHaveURL(/lead=/);
+  await expect(
+    panel.getByRole('heading', { name: 'Contact & customer', exact: true }),
+  ).toBeVisible();
+  await opened;
+  await expect(bar).toHaveAttribute('data-phase', 'idle');
+  // Long enough for a second bar to have shown itself.
+  await page.waitForTimeout(400);
+  const phases = await page.evaluate((): unknown => Reflect.get(window, 'barPhases'));
+  expect(phases).toEqual(['loading', 'finishing', 'fading', 'idle']);
+  expect(inboxRequests).toBe(0);
+});
+
+test('a delayed saved view list does not block rows or the lead panel', async ({ page }) => {
+  const counts = { members: 0, properties: 0, views: 0 };
+  page.on('request', (request) => {
+    if (request.method() !== 'GET') return;
+    const path = new URL(request.url()).pathname;
+    if (path.endsWith('/members')) counts.members++;
+    if (path.endsWith('/properties')) counts.properties++;
+    if (path.endsWith('/views')) counts.views++;
+  });
+  let release = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route(/\/workspaces\/[^/]+\/views(?:\?|$)/, async (route) => {
+    if (route.request().method() === 'GET') await gate;
+    await route.continue();
+  });
+  try {
+    const started = Date.now();
+    await page.goto('/w/canadawide/leads?type=internet');
+    const row = page.getByRole('link', { name: 'Avery Example', exact: true });
+    await expect(row).toBeVisible();
+    const rowMs = Date.now() - started;
+    const clicked = Date.now();
+    await row.click();
+    const panel = page.getByRole('complementary', { name: 'Lead', exact: true });
+    await expect(
+      panel.getByRole('heading', { name: 'Contact & customer', exact: true }),
+    ).toBeVisible();
+    const panelMs = Date.now() - clicked;
+    await panel.getByRole('button', { name: 'Close panel' }).click();
+    await expect(panel).toBeHidden();
+    await expect(page).toHaveURL(/type=internet/);
+    await expect(page).not.toHaveURL(/lead=/);
+    await expect(row).toBeVisible();
+    expect(counts.views).toBeGreaterThan(0);
+    console.info('Synthetic inbox journey', { rowMs, panelMs, ...counts });
+  } finally {
+    release();
+  }
+});
 
 test('the inbox shows each lead type with counts and searches as you type', async ({ page }) => {
   const errors = trackErrors(page);
@@ -93,7 +202,7 @@ test('the dashboard lists the follow-ups due, and Leads filters to them', async 
   await expect(page.getByRole('heading', { level: 2, name: 'Follow-ups due' })).toBeVisible();
   // The site's busiest type over the last 30 days: CanadaWide's internet leads.
   await expect(page.getByRole('heading', { name: 'New leads', exact: true })).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'Funnel by stage' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Where leads end up' })).toBeVisible();
   // The period lives in the URL, so the view can be shared.
   await page.getByRole('button', { name: /change the period/ }).click();
   await page
@@ -111,7 +220,10 @@ test('the dashboard lists the follow-ups due, and Leads filters to them', async 
   await expect(followUp).toContainText(/Overdue by \d+ days/);
 
   await page.getByRole('link', { name: 'Open the follow-ups in Leads' }).click();
-  await expect(page).toHaveURL(/\/leads\?due=1$/);
+  // The saved column layout can hydrate after the dashboard link opens.
+  await expect(page).toHaveURL(
+    (url) => url.pathname === '/w/canadawide/leads' && url.searchParams.get('due') === '1',
+  );
   await openInboxMenu(page, 'Filters');
   const toggle = page.getByRole('button', { name: /Follow-ups due\s*1/ });
   await expect(toggle).toHaveAttribute('aria-pressed', 'true');
@@ -139,7 +251,7 @@ test("the source report counts CanadaWide's internet leads per source and opens 
     'aria-pressed',
     'true',
   );
-  const leadType = page.getByLabel('Lead type');
+  const leadType = page.getByRole('combobox', { name: 'Lead type' });
   await expect(leadType.locator('option:checked')).toHaveText('Internet');
 
   const table = page.getByRole('table', { name: 'Leads per source, all time' });
@@ -201,7 +313,9 @@ test('a lead is assigned, noted and given a task, which then shows in My tasks',
   await page.getByRole('link', { name: 'Avery Example' }).click();
   await page.getByRole('link', { name: 'Open full page' }).click();
   await expect(page.getByRole('heading', { level: 1, name: 'Avery Example' })).toBeVisible();
-  await expect(page.getByText('12 Example Street')).toBeVisible();
+  await expect(
+    page.getByRole('region', { name: 'Service address' }).getByText('12 Example Street'),
+  ).toBeVisible();
   const timeline = page.getByRole('region', { name: 'Timeline' });
   await expect(timeline).toContainText('moved this from New to Qualified');
 
@@ -221,7 +335,7 @@ test('a lead is assigned, noted and given a task, which then shows in My tasks',
   await expect(page.getByRole('region', { name: /Tasks/ })).toContainText('Book the installer');
 
   await page.getByRole('link', { name: 'My tasks' }).click();
-  await expect(page.getByRole('heading', { level: 1, name: 'My tasks' })).toBeVisible();
+  await expect(page.getByRole('group', { name: 'Whose tasks' })).toBeVisible();
   const installTask = page.getByText('Confirm the install window');
   await expect(installTask).toBeVisible();
   const overdue = page.locator('summary').filter({ hasText: 'Overdue' });
@@ -245,7 +359,7 @@ test('the Tasks board moves tasks by status and by date, and remembers the layou
 }) => {
   const errors = trackErrors(page);
   await page.goto('/w/canadawide/tasks');
-  await expect(page.getByRole('heading', { level: 1, name: 'My tasks' })).toBeVisible();
+  await expect(page.getByRole('group', { name: 'Whose tasks' })).toBeVisible();
   await page.getByRole('button', { name: 'Board', exact: true }).click();
   const byStatus = page.getByRole('region', { name: 'Tasks board by status' });
   await expect(byStatus).toBeVisible();
@@ -293,7 +407,7 @@ test('the Tasks board moves tasks by status and by date, and remembers the layou
 test('a plain task is made on the Tasks page and moved across the board', async ({ page }) => {
   const errors = trackErrors(page);
   await page.goto('/w/canadawide/tasks');
-  await expect(page.getByRole('heading', { level: 1, name: 'My tasks' })).toBeVisible();
+  await expect(page.getByRole('group', { name: 'Whose tasks' })).toBeVisible();
   await page.getByRole('button', { name: 'Add task', exact: true }).click();
   const form = page.getByRole('form', { name: 'New task' });
   const title = 'Order SIM stock for the shop';
@@ -314,6 +428,16 @@ test('a plain task is made on the Tasks page and moved across the board', async 
   await page.getByRole('menuitem', { name: 'In progress' }).click();
   await expect(statusColumn('In progress')).toContainText(title);
   await page.getByRole('button', { name: `Move “${title}”` }).click();
+  await page.getByRole('menuitem', { name: 'Backlog', exact: true }).click();
+  await expect(statusColumn('Backlog')).toContainText(title);
+  await page.reload();
+  await expect(statusColumn('Backlog')).toContainText(title);
+
+  await statusColumn('Backlog').getByText(title, { exact: true }).dragTo(statusColumn('In review'));
+  await expect(statusColumn('In review')).toContainText(title);
+  await page.reload();
+  await expect(statusColumn('In review')).toContainText(title);
+  await page.getByRole('button', { name: `Move “${title}”` }).click();
   await page.getByRole('menuitem', { name: 'Done' }).click();
   await expect(statusColumn('Done')).toContainText(title);
   // Saved, not only shown: a reload reads it back from the backend.
@@ -326,7 +450,7 @@ test('a plain task is made on the Tasks page and moved across the board', async 
 test('the composer adds a plain task and a lead task, one after another', async ({ page }) => {
   const errors = trackErrors(page);
   await page.goto('/w/canadawide/tasks');
-  await expect(page.getByRole('heading', { level: 1, name: 'My tasks' })).toBeVisible();
+  await expect(page.getByRole('group', { name: 'Whose tasks' })).toBeVisible();
   // The C key opens the composer, with the cursor in the task name (once the page may add).
   await expect(page.getByRole('button', { name: 'Add task', exact: true })).toBeVisible();
   await page.keyboard.press('c');
@@ -563,7 +687,8 @@ test('a custom property is set in the side panel, filtered on, saved as a view, 
   expect(await page.evaluate(() => window.scrollY)).toBe(scrollBefore);
   await expect(page.getByRole('heading', { level: 1, name: 'Leads' })).toBeInViewport();
   await expect(page.getByRole('tablist', { name: 'Lead types' })).toBeInViewport();
-  const custom = panel.getByRole('region', { name: 'Custom' });
+  const custom = panel.getByRole('region', { name: 'Custom', exact: true });
+  await openSection(custom);
   await custom.getByRole('button', { name: 'Edit' }).click();
   await custom.getByLabel('Referral code').fill('R-100');
   await custom.getByRole('button', { name: 'Save' }).click();
@@ -619,10 +744,9 @@ test('a custom property is set in the side panel, filtered on, saved as a view, 
   await expect(rows).toHaveCount(1);
   await expect(rows.first()).toContainText('Drew Testcase');
   await expect(leadHeader).toHaveAttribute('aria-sort', 'ascending');
-  // The roomy rows: the email sits on its own line under the name.
-  const nameBox = await rows.first().getByRole('link', { name: 'Drew Testcase' }).boundingBox();
-  const emailBox = await rows.first().getByText('drew@example.test').boundingBox();
-  expect(nameBox && emailBox && emailBox.y >= nameBox.y + nameBox.height - 1).toBe(true);
+  // When it came in leads the row, and the name stands without the email.
+  await expect(page.getByRole('columnheader').nth(1)).toContainText('Submitted');
+  await expect(rows.first().getByText('drew@example.test')).toHaveCount(0);
   const rowHeight = await rows.first().evaluate((row) => row.getBoundingClientRect().height);
   expect(rowHeight).toBeGreaterThan(36);
   await switcher.click();
@@ -653,7 +777,8 @@ test('a custom property is set in the side panel, filtered on, saved as a view, 
   await expect(page.getByRole('dialog', { name: 'Delete view' })).toHaveCount(0);
 
   await page.getByRole('link', { name: 'Drew Testcase' }).click();
-  const cleanup = panel.getByRole('region', { name: 'Custom' });
+  const cleanup = panel.getByRole('region', { name: 'Custom', exact: true });
+  await openSection(cleanup);
   await cleanup.getByRole('button', { name: 'Edit' }).click();
   await cleanup.getByLabel('Referral code').fill('');
   await cleanup.getByRole('button', { name: 'Save' }).click();
@@ -690,7 +815,7 @@ test('a plan is added, an order is marked paid, filtered on, archived and restor
   await page.getByRole('button', { name: 'Add SIM order plan' }).click();
   const addPlan = page.getByRole('dialog', { name: 'Add plan' });
   await addPlan.getByLabel('Name').fill('Chatr 25GB');
-  await addPlan.getByLabel('Price (CAD)').fill('35');
+  await addPlan.getByLabel('Price').fill('35');
   await expect(addPlan.getByLabel('Billing period')).toHaveValue('month');
   await addPlan.getByRole('checkbox', { name: 'Payment required' }).click();
   await expect(addPlan.getByRole('checkbox', { name: 'Payment required' })).toBeChecked();
@@ -707,6 +832,7 @@ test('a plan is added, an order is marked paid, filtered on, archived and restor
   const panel = page.getByRole('complementary', { name: 'Lead' });
   await expect(panel.getByRole('heading', { name: 'Nadia Khan' })).toBeVisible();
   const order = panel.getByRole('region', { name: 'Order' });
+  await openSection(order);
   const orderValue = (label: string) => order.locator(`dt:text-is("${label}") + dd`);
   await expect(orderValue('Plan')).toContainText('Rogers 60GB');
   await expect(order.getByText(/^Frozen /)).toHaveText(
@@ -747,7 +873,9 @@ test('a plan is added, an order is marked paid, filtered on, archived and restor
   await expect(page.getByRole('link', { name: 'Nadia Khan' })).toHaveCount(0);
 
   await page.getByRole('tab', { name: /Archive\s*1/ }).click();
-  await expect(page).toHaveURL(/archived=1/);
+  await expect(page).toHaveURL(
+    (url) => url.searchParams.get('archived') === '1' && !url.searchParams.has('lead'),
+  );
   await page.getByRole('link', { name: 'Nadia Khan' }).click();
   await expect(panel.getByText(/This lead is archived \(since /)).toBeVisible();
   await panel.getByRole('button', { name: 'Restore' }).click();
@@ -761,6 +889,7 @@ test('a plan is added, an order is marked paid, filtered on, archived and restor
   await expect(stage.locator('option', { hasText: /Paid|Invoiced/ })).toHaveCount(0);
 
   // Clean up: payment back to pending, the new plan no longer sold (plans are never deleted).
+  await openSection(order);
   await order.getByRole('button', { name: 'Edit' }).click();
   await order.getByLabel('Payment status').selectOption({ label: 'Pending' });
   await order.getByRole('button', { name: 'Save' }).click();
@@ -782,18 +911,16 @@ test('a SIM order is approved, dispatched and activated by automations, and a te
   page,
 }) => {
   const errors = trackErrors(page);
-  const dispatchedRule = 'When a SIM order moves to Delivered → send the Dispatched email';
-  const activatedRule = 'When a SIM order moves to Activated → send the Activated email';
-  const flows = page.getByRole('table', { name: 'Automation flows' });
-  const ruleRow = (label: string) =>
-    flows.getByRole('row').filter({ has: page.getByRole('switch', { name: label, exact: true }) });
+  const dispatchedRule = 'Order dispatched email';
+  const activatedRule = 'SIM activated email';
 
-  // Automations: the six built-in flows and the custom one, every one off
-  // until the owner switches it on.
+  // Automations: the ready-made emails and the team's own, every one off until
+  // the owner turns it on. The mobility one is folded away: no such lead ever
+  // came in on this website.
   await page.goto('/w/getcanadasim/automations');
-  const switches = flows.getByRole('switch');
-  await expect(switches).toHaveCount(7);
-  await expect(flows.getByText('Built in', { exact: true })).toHaveCount(6);
+  const switches = page.getByRole('switch');
+  await expect(switches).toHaveCount(6);
+  await expect(page.getByRole('button', { name: 'Not used on this website (1)' })).toBeVisible();
   await expect(page.getByRole('switch', { name: 'Verified follow-up', exact: true })).toBeVisible();
   for (const toggle of await switches.all()) {
     await expect(toggle).toHaveAttribute('aria-checked', 'false');
@@ -801,6 +928,7 @@ test('a SIM order is approved, dispatched and activated by automations, and a te
   for (const rule of [dispatchedRule, activatedRule]) {
     const toggle = page.getByRole('switch', { name: rule, exact: true });
     await toggle.click();
+    await confirmTurnOn(page);
     await expect(toggle).toHaveAttribute('aria-checked', 'true');
   }
   // Saved, not only shown: they are still on after a reload.
@@ -873,21 +1001,20 @@ test('a SIM order is approved, dispatched and activated by automations, and a te
   await expect(stage).toHaveValue('activated');
   await expect(timeline).toContainText('Activated email queued by an automation');
 
-  // Automations: each flow ran once; the Dispatched flow's page shows Nadia Khan's run.
+  // Automations: each ran once; the dispatched one's page shows Nadia Khan's run.
   await page.goto('/w/getcanadasim/automations');
   for (const rule of [dispatchedRule, activatedRule]) {
-    // Name, When, On, Last run, Runs, Status.
-    await expect(ruleRow(rule).getByRole('cell').nth(4)).toHaveText('1');
+    await expect(flowRow(page, rule)).toContainText('1 time so far');
   }
-  await ruleRow(dispatchedRule).getByRole('link', { name: dispatchedRule, exact: true }).click();
+  await page.getByRole('link', { name: dispatchedRule, exact: true }).click();
   await expect(page.getByRole('heading', { level: 1, name: dispatchedRule })).toBeVisible();
   await expect(
     page
-      .getByRole('region', { name: 'What it does' })
-      .getByText('Send the Dispatched email', { exact: true }),
+      .getByRole('list', { name: 'What this automation does' })
+      .getByText('Send the customer the Dispatched email', { exact: true }),
   ).toBeVisible();
-  await page.getByRole('tab', { name: /^Runs/ }).click();
-  const runs = page.getByRole('list', { name: 'Recent runs' }).getByRole('listitem');
+  await page.getByRole('tab', { name: 'History' }).click();
+  const runs = page.getByRole('list', { name: 'History' }).getByRole('listitem');
   await expect(runs).toHaveCount(1);
   await expect(runs.first().getByRole('link', { name: 'Nadia Khan' })).toBeVisible();
   await expect(runs.first()).toContainText('Completed');
@@ -965,38 +1092,39 @@ test('a customer’s change request is approved on the lead page', async ({ page
 });
 
 const flowRow = (page: Page, name: string) =>
-  page
-    .getByRole('table', { name: 'Automation flows' })
-    .getByRole('row')
-    .filter({ has: page.getByRole('link', { name, exact: true }) });
+  page.getByRole('listitem').filter({ has: page.getByRole('link', { name, exact: true }) });
 
-test('a custom flow with an if/else and a wait is read on its page, switched on and fires on a move', async ({
+/** An automation that emails customers asks once before it starts. */
+const confirmTurnOn = (page: Page) =>
+  page
+    .getByRole('dialog', { name: 'This will email customers' })
+    .getByRole('button', { name: 'Turn on' })
+    .click();
+
+test('an automation with a check and a wait is read on its page, turned on and runs on a move', async ({
   page,
 }) => {
   const errors = trackErrors(page);
   await page.goto('/w/getcanadasim/automations');
   const row = flowRow(page, 'Verified follow-up');
-  await expect(row).toContainText('A SIM order moves to Verified');
-  await expect(row.getByText(/Needs attention|Not activated|Draft changes/)).toHaveCount(0);
+  await expect(row).toContainText('When a SIM order moves to Verified');
+  await expect(row.getByText(/Needs attention|Not finished|Changes not live yet/)).toHaveCount(0);
 
-  // Its page opens on the canvas and toggles to List view reading the flow top to bottom, the branches labelled Yes and No.
+  // Its page reads from top to bottom, both answers of the check labelled.
   await row.getByRole('link', { name: 'Verified follow-up', exact: true }).click();
   await expect(page.getByRole('heading', { level: 1, name: 'Verified follow-up' })).toBeVisible();
-  await expect(page.getByText('Active, version 1')).toBeVisible();
-  const definition = page.getByRole('region', { name: 'What it does' });
-  await expect(definition.getByRole('region', { name: 'Automation flow canvas' })).toBeVisible();
-  await page.getByRole('button', { name: 'List view' }).click();
-  await expect(definition.getByRole('list', { name: 'Yes' })).toBeVisible();
+  const definition = page.getByRole('list', { name: 'What this automation does' });
+  await expect(definition.getByRole('region', { name: 'If yes' })).toBeVisible();
   const text = (await definition.textContent()) ?? '';
   let at = 0;
   for (const words of [
     'When a SIM order moves to Verified',
-    'If the plan is Rogers 60GB',
-    'Yes',
-    'Create the task "Call {first name} about {order number}" due in 1 day for the lead\'s owner',
-    'No',
+    'Check if the plan is Rogers 60GB',
+    'If yes',
+    'Create the task “Call {first name} about {order number}” due in 1 day for the lead’s owner',
+    'If no',
     'Wait 2 days',
-    'Send the Activated email',
+    'Send the customer the Activated email',
   ]) {
     const found = text.indexOf(words, at);
     expect(found, words).toBeGreaterThanOrEqual(0);
@@ -1004,12 +1132,13 @@ test('a custom flow with an if/else and a wait is read on its page, switched on 
   }
   const flowPage = page.url();
 
-  // Back on the list, switched on.
+  // Back on the list, turned on.
   await page.getByRole('link', { name: 'All automations' }).click();
   const toggle = flowRow(page, 'Verified follow-up').getByRole('switch', {
     name: 'Verified follow-up',
   });
   await toggle.click();
+  await confirmTurnOn(page);
   await expect(toggle).toHaveAttribute('aria-checked', 'true');
 
   // Leila Ahmadi's order (Rogers 60GB) moves from Pending to Verified: the yes branch.
@@ -1030,8 +1159,8 @@ test('a custom flow with an if/else and a wait is read on its page, switched on 
 
   // The flow's page shows the run, completed, for Leila Ahmadi.
   await page.goto(flowPage);
-  await page.getByRole('tab', { name: /^Runs/ }).click();
-  const runs = page.getByRole('list', { name: 'Recent runs' }).getByRole('listitem');
+  await page.getByRole('tab', { name: 'History' }).click();
+  const runs = page.getByRole('list', { name: 'History' }).getByRole('listitem');
   await expect(runs).toHaveCount(1);
   await expect(runs.first().getByRole('link', { name: 'Leila Ahmadi' })).toBeVisible();
   await expect(runs.first()).toContainText('Completed');
@@ -1040,13 +1169,14 @@ test('a custom flow with an if/else and a wait is read on its page, switched on 
 
 test('a rescued checkout is submitted and gets the Order received email', async ({ page }) => {
   const errors = trackErrors(page);
-  const orderReceived = 'When an order is submitted on the website → send the Order received email';
+  const orderReceived = 'Order received email';
   await page.goto('/w/getcanadasim/automations');
   const toggle = flowRow(page, orderReceived).getByRole('switch', {
     name: orderReceived,
     exact: true,
   });
   await toggle.click();
+  await confirmTurnOn(page);
   await expect(toggle).toHaveAttribute('aria-checked', 'true');
 
   // Omar Haddad never finished his checkout; staff move it on to Pending.
@@ -1063,87 +1193,79 @@ test('a rescued checkout is submitted and gets the Order received email', async 
   await expect(timeline).toContainText('submitted this checkout for the customer');
   await expect(timeline).toContainText('moved this from Incomplete to Pending');
 
-  // Submitted now: the order received flow ran once for it.
+  // Submitted now: the order received email ran once for it.
   await page.goto('/w/getcanadasim/automations');
-  await expect(flowRow(page, orderReceived).getByRole('cell').nth(4)).toHaveText('1');
+  await expect(flowRow(page, orderReceived)).toContainText('1 time so far');
   expect(errors).toEqual([]);
 });
 
-test('a custom flow is built on the canvas with an if/else, activated, switched on and its run read step by step', async ({
+test('an automation with a check is built from scratch, turned on and its history read step by step', async ({
   page,
 }) => {
   const errors = trackErrors(page);
   await page.goto('/w/getcanadasim/automations');
-  await page.getByRole('button', { name: 'New flow' }).click();
-  const createDialog = page.getByRole('dialog', { name: 'New flow' });
-  await createDialog.getByLabel('Name').fill('Verified branch check');
-  await createDialog.getByRole('button', { name: 'Create' }).click();
+  await page.getByRole('button', { name: 'New automation' }).click();
+  await page.getByRole('button', { name: 'Start from scratch' }).click();
+  const status = page.getByRole('region', { name: 'Status' });
+  await expect(status).toBeVisible();
 
+  await page.getByRole('button', { name: 'More', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Rename' }).click();
+  const rename = page.getByRole('dialog', { name: 'Rename' });
+  await rename.getByLabel('Name').fill('Verified branch check');
+  await rename.getByRole('button', { name: 'Save' }).click();
   await expect(
     page.getByRole('heading', { level: 1, name: 'Verified branch check' }),
   ).toBeVisible();
-  const canvas = page.getByRole('region', { name: 'Automation flow canvas' });
-  await expect(canvas).toBeVisible();
 
-  // Configure the trigger: when a SIM order enters Verified.
-  await canvas.getByRole('button', { name: 'Trigger: Choose when this flow runs' }).click();
-  const triggerPanel = page.getByRole('complementary', { name: 'Trigger' });
-  await triggerPanel.getByLabel('When', { exact: true }).selectOption('stage_entered');
-  await triggerPanel.getByLabel('Lead type', { exact: true }).selectOption('sim_order');
-  await triggerPanel.getByLabel('Stage').selectOption('verified');
-
-  // Add an If/else step on plan (Rogers 60GB).
-  await canvas.getByRole('button', { name: 'Add first step' }).click();
-  await page
-    .getByRole('menu', { name: 'Add step' })
-    .getByRole('menuitem', { name: 'If/else' })
+  // It starts when a SIM order moves to Verified.
+  const steps = page.getByRole('list', { name: 'What this automation does' });
+  await steps
+    .getByRole('group', { name: 'When should it start?' })
+    .getByRole('button', { name: /^A status changes/ })
     .click();
-  const ifPanel = page.getByRole('complementary', { name: 'If/else' });
-  await ifPanel.getByRole('button', { name: 'Add condition' }).click();
-  await ifPanel.getByLabel('Condition 1 kind').selectOption('plan');
-  await ifPanel.getByRole('checkbox', { name: 'Rogers 60GB' }).check();
+  await steps.getByLabel('Which leads?').selectOption('sim_order');
+  await steps.getByLabel('To', { exact: true }).selectOption('verified');
+  await steps.getByRole('button', { name: 'Done', exact: true }).click();
 
-  // The insertion menu must stay above the existing If/else card. Exercise
-  // insertion before a card, then remove that temporary step through its panel.
-  await canvas.getByRole('button', { name: 'Add first step' }).click();
-  await page
-    .getByRole('menu', { name: 'Add step' })
-    .getByRole('menuitem', { name: 'Wait' })
+  // A check on the plan (Rogers 60GB).
+  const menu = page.getByRole('dialog', { name: 'What should happen?' });
+  const pick = async (name: RegExp) => {
+    // The menu before this one may still be fading out.
+    await expect(menu).toHaveCount(1);
+    await menu.getByRole('button', { name }).click();
+  };
+  await steps.getByRole('button', { name: 'Add a step', exact: true }).click();
+  await pick(/^Yes or no check/);
+  await steps.getByRole('button', { name: 'Add a condition' }).click();
+  await steps.getByLabel('Condition 1: what to check').selectOption('plan');
+  await steps
+    .getByRole('group', { name: 'Condition 1: plans' })
+    .getByText('Rogers 60GB', { exact: true })
     .click();
-  await page
-    .getByRole('complementary', { name: 'Wait' })
-    .getByRole('button', { name: 'Remove step' })
-    .click();
+  await steps.getByRole('button', { name: 'Done', exact: true }).click();
 
-  // In the Yes branch, send the Information needed email.
-  await canvas.getByRole('button', { name: 'Add step to Yes branch' }).click();
-  await page
-    .getByRole('menu', { name: 'Add step' })
-    .getByRole('menuitem', { name: 'Send email' })
-    .click();
-  const emailPanel = page.getByRole('complementary', { name: 'Send email' });
-  await emailPanel.getByLabel('Email template').selectOption('information_needed');
+  // A step can go in before the check, and be deleted again.
+  await steps.getByRole('button', { name: 'Add a step here' }).first().click();
+  await pick(/^Wait/);
+  await steps.getByRole('button', { name: 'Delete step' }).click();
 
-  // In the No branch, create a task for the lead's owner.
-  await canvas.getByRole('button', { name: 'Add step to No branch' }).click();
-  await page
-    .getByRole('menu', { name: 'Add step' })
-    .getByRole('menuitem', { name: 'Create task' })
-    .click();
-  const taskPanel = page.getByRole('complementary', { name: 'Create task' });
-  await taskPanel.getByLabel('Task title').fill('Verify Fido SIM for {first name}');
+  // Yes: the Information needed email. No: a task for the lead's owner.
+  const yes = steps.getByRole('region', { name: 'If yes' });
+  await yes.getByRole('button', { name: 'Add a step', exact: true }).click();
+  await pick(/^Email the customer/);
+  await yes.getByLabel('Which email?').selectOption('information_needed');
+  const no = steps.getByRole('region', { name: 'If no' });
+  await no.getByRole('button', { name: 'Add a step', exact: true }).click();
+  await pick(/^Create a task/);
+  await no.getByLabel('What needs to be done?').fill('Verify Fido SIM for {first name}');
 
-  // Save draft, activate and switch on.
-  await page.getByRole('button', { name: 'Save draft' }).click();
-  await expect(page.getByText('Saved')).toBeVisible();
-  await page.getByRole('button', { name: 'Activate' }).click();
-  const activateDialog = page.getByRole('dialog', { name: 'Activate Verified branch check?' });
-  await activateDialog.getByRole('button', { name: 'Activate' }).click();
-  await expect(page.getByText('Active, version 1')).toBeVisible();
-
-  const toggle = page.getByRole('switch', { name: 'Verified branch check' });
-  await toggle.click();
-  await expect(toggle).toHaveAttribute('aria-checked', 'true');
+  // It saves by itself; one button makes it live and starts it.
+  await expect(page.getByText('Saved', { exact: true })).toBeVisible();
+  await expect(status).toContainText('Everything is filled in.');
+  await status.getByRole('button', { name: 'Turn on' }).click();
+  await confirmTurnOn(page);
+  await expect(status).toContainText('It runs by itself.');
   const flowUrl = page.url();
 
   // Omar Haddad (Fido 75GB plan, now on Pending) moves to Verified: the No branch runs.
@@ -1162,18 +1284,47 @@ test('a custom flow is built on the canvas with an if/else, activated, switched 
     'Verify Fido SIM for Omar',
   );
 
-  // On the Runs tab, the run for Omar Haddad is completed and shows each step's outcome.
+  // The history shows it ran for Omar Haddad, and what each step did.
   await page.goto(flowUrl);
-  await page.getByRole('tab', { name: /^Runs/ }).click();
-  const runs = page.getByRole('list', { name: 'Recent runs' }).getByRole('listitem');
+  await page.getByRole('tab', { name: 'History' }).click();
+  const runs = page.getByRole('list', { name: 'History' }).getByRole('listitem');
   await expect(runs).toHaveCount(1);
   await expect(runs.first().getByRole('link', { name: 'Omar Haddad' })).toBeVisible();
   await expect(runs.first()).toContainText('Completed');
-  await runs.first().getByRole('button', { name: 'Steps for Omar Haddad' }).click();
-  const stepOutcomes = runs.first().getByRole('list', { name: 'Step outcomes for Omar Haddad' });
-  await expect(stepOutcomes).toContainText('Done (No branch)');
-  await expect(stepOutcomes).toContainText('Done');
+  await runs.first().getByRole('button', { name: 'What it did for Omar Haddad' }).click();
+  const did = runs.first().getByRole('list', { name: 'Steps for Omar Haddad' });
+  await expect(did).toContainText('The answer was no');
+  await expect(did.getByText('Done', { exact: true })).toBeVisible();
   expect(errors).toEqual([]);
+});
+
+async function changeAppearance(page: Page, choice: 'Light' | 'Dark' | 'System') {
+  await page.getByRole('button', { name: 'Appearance' }).click();
+  await page.getByRole('menuitemradio', { name: choice }).click();
+}
+
+test('dashboard keeps dark filters and chart titles neutral on mobile', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await page.goto('/w/canadawide/dashboard');
+  const filters = page.getByRole('search', { name: 'Dashboard filters' });
+  const heading = page.locator('[data-insight-heading]').first();
+  await expect(filters).toHaveCSS('background-color', 'rgb(21, 21, 21)');
+  await expect(heading).toHaveCSS('background-color', 'rgb(21, 21, 21)');
+
+  const week = filters.getByRole('button', { name: '7 days', exact: true });
+  const month = filters.getByRole('button', { name: '30 days', exact: true });
+  await week.click();
+  await expect(week).toHaveAttribute('aria-pressed', 'true');
+  await expect(month).toHaveAttribute('aria-pressed', 'false');
+  const inactive = await month.evaluate((button) => getComputedStyle(button).backgroundColor);
+  await expect(week).not.toHaveCSS('background-color', inactive);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+
+  await changeAppearance(page, 'Light');
+  await expect(filters).toHaveCSS('background-color', 'rgb(250, 251, 252)');
+  await expect(heading).toHaveCSS('background-color', 'rgb(250, 251, 252)');
+  await expect(week).toHaveAttribute('aria-pressed', 'true');
 });
 
 test('the redesigned workspace supports page finding, persistent themes and narrow screens', async ({
@@ -1193,11 +1344,17 @@ test('the redesigned workspace supports page finding, persistent themes and narr
   await finder.getByRole('textbox', { name: 'Search leads and pages' }).fill('settings');
   await finder.getByRole('link', { name: 'Settings', exact: true }).click();
   await expect(page.getByRole('navigation', { name: 'Settings sections' })).toBeVisible();
-  await page.getByRole('button', { name: 'Switch to dark mode' }).click();
+  await changeAppearance(page, 'Dark');
   await page.reload();
-  await expect(page.getByRole('button', { name: 'Switch to light mode' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Appearance' })).toBeVisible();
   await expect(page.locator('html')).toHaveClass(/dark/);
-  await page.getByRole('button', { name: 'Switch to light mode' }).click();
+  await changeAppearance(page, 'Light');
+
+  await changeAppearance(page, 'System');
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await expect(page.locator('html')).toHaveClass(/dark/);
+  await page.emulateMedia({ colorScheme: 'light' });
+  await expect(page.locator('html')).not.toHaveClass(/dark/);
 
   const pages: { route: string; title: string }[] = [
     { route: 'dashboard', title: 'Dashboard' },
@@ -1207,7 +1364,11 @@ test('the redesigned workspace supports page finding, persistent themes and narr
   ];
   for (const { route, title } of pages) {
     await page.goto(`/w/getcanadasim/${route}`);
-    await expect(page.getByRole('heading', { level: 1, name: title, exact: true })).toBeVisible();
+    if (route === 'tasks') {
+      await expect(page.getByRole('group', { name: 'Whose tasks' })).toBeVisible();
+    } else {
+      await expect(page.getByRole('heading', { level: 1, name: title, exact: true })).toBeVisible();
+    }
     if (route === 'dashboard')
       await expect(page.getByRole('heading', { name: 'New orders', exact: true })).toBeVisible();
     if (route.startsWith('leads'))
@@ -1220,7 +1381,7 @@ test('the redesigned workspace supports page finding, persistent themes and narr
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto('/w/getcanadasim/dashboard');
   await expect(page.getByRole('heading', { level: 1, name: 'Dashboard' })).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'Funnel by stage' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Where leads end up' })).toBeVisible();
   await expect
     .poll(() => page.evaluate(() => document.documentElement.scrollWidth))
     .toBeLessThanOrEqual(391);
@@ -1241,6 +1402,10 @@ test('lead panel tabs preserve drafts and work on desktop and mobile', async ({
 }, testInfo) => {
   const errors = trackErrors(page);
   async function checkScrolledTabs(surface: Locator) {
+    // With every dropdown closed Home fits the window, so open two to have a page to scroll.
+    for (const name of ['Order', 'Request']) {
+      await openSection(surface.getByRole('region', { name, exact: true }));
+    }
     const tabs = surface.getByRole('tablist', { name: 'Lead sections' });
     const scroller = surface.locator('[data-slot="tabs"]').locator('..');
     await scroller.evaluate((element) => {
@@ -1328,12 +1493,12 @@ test('lead panel tabs preserve drafts and work on desktop and mobile', async ({
       height: button.getBoundingClientRect().height,
       radius: Number.parseFloat(getComputedStyle(button).borderRadius),
     }));
-    // On a wide screen each is a pill that names itself beside its icon.
+    // Wide controls show a label and use the Clean button radius.
     expect(dimensions.width).toBeGreaterThan(dimensions.height);
-    expect(dimensions.radius).toBeGreaterThanOrEqual(dimensions.height / 2);
+    expect(dimensions.radius).toBe(8);
   }
   await expect(page.getByRole('combobox', { name: /^Assignee/ })).toHaveCount(0);
-  await page.getByRole('button', { name: 'Switch to dark mode' }).click();
+  await changeAppearance(page, 'Dark');
   await expect(page.locator('html')).toHaveClass(/dark/);
   await checkDropdownContrast();
   await page.screenshot({
@@ -1352,17 +1517,21 @@ test('lead panel tabs preserve drafts and work on desktop and mobile', async ({
     path: testInfo.outputPath('design-inbox-table-options.png'),
     animations: 'disabled',
   });
-  await displayMenu.getByRole('button', { name: 'Board', exact: true }).click();
+  await page.keyboard.press('Escape');
+  // Table and Board sit in the toolbar itself, not in the menu.
+  const layout = page.getByRole('radiogroup', { name: 'Layout', exact: true });
+  await layout.getByRole('radio', { name: 'Board', exact: true }).click();
   await expect(page).toHaveURL(/layout=board/);
+  await openInboxMenu(page, 'View options');
   await expect(displayMenu.getByText('Board columns', { exact: true })).toBeVisible();
   await displayMenu.screenshot({
     path: testInfo.outputPath('design-inbox-board-options.png'),
     animations: 'disabled',
   });
-  await displayMenu.getByRole('button', { name: 'Table', exact: true }).click();
-  await expect(page).not.toHaveURL(/layout=board/);
   await page.keyboard.press('Escape');
-  await page.getByRole('button', { name: 'Switch to light mode' }).click();
+  await layout.getByRole('radio', { name: 'Table', exact: true }).click();
+  await expect(page).not.toHaveURL(/layout=board/);
+  await changeAppearance(page, 'Light');
   await expect(page.locator('html')).not.toHaveClass(/dark/);
   await page.getByRole('link', { name: 'Avery Example', exact: true }).click();
   const panel = page.getByRole('complementary', { name: 'Lead', exact: true });
@@ -1370,13 +1539,24 @@ test('lead panel tabs preserve drafts and work on desktop and mobile', async ({
     'aria-selected',
     'true',
   );
-  await expect(panel.getByRole('heading', { name: 'Contact', exact: true })).toBeVisible();
+  await expect(
+    panel.getByRole('heading', { name: 'Contact & customer', exact: true }),
+  ).toBeVisible();
+  // The name and actions head the panel; Home opens on one list of properties.
   const recordHeader = panel.locator('[data-slot="lead-record-header"]');
-  await expect(recordHeader.getByText('Stage', { exact: true })).toBeVisible();
-  await expect(recordHeader.getByText('Assignee', { exact: true })).toBeVisible();
+  const properties = panel.getByRole('group', { name: 'Properties', exact: true });
+  await expect(properties.getByText('Stage', { exact: true })).toBeVisible();
+  await expect(properties.getByText('Assignee', { exact: true })).toBeVisible();
   await expect(recordHeader.getByRole('button', { name: 'Copy info' })).toBeVisible();
   await expect(recordHeader.getByRole('button', { name: 'Archive', exact: true })).toBeVisible();
   await expect(recordHeader.getByRole('link', { name: 'Print delivery letter' })).toHaveCount(0);
+  // The sheet leaves the table toolbar in place.
+  await expect(page.getByRole('searchbox', { name: 'Search leads', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Filters', exact: true })).toBeVisible();
+  await page.screenshot({
+    path: testInfo.outputPath('design-inbox-with-panel-light.png'),
+    animations: 'disabled',
+  });
   await checkDropdownContrast();
   await panel.getByRole('tab', { name: 'Notes', exact: true }).click();
   await panel.getByRole('textbox', { name: 'Add a note' }).fill('Call about the installation date');
@@ -1401,7 +1581,7 @@ test('lead panel tabs preserve drafts and work on desktop and mobile', async ({
   await expect(panel.getByRole('region', { name: 'Timeline' })).toContainText(
     'Call about the installation date',
   );
-  await page.getByRole('button', { name: 'Switch to dark mode' }).click();
+  await changeAppearance(page, 'Dark');
   await checkDropdownContrast();
   await panel.screenshot({
     path: testInfo.outputPath('design-lead-panel-timeline.png'),
@@ -1444,6 +1624,7 @@ test('lead panel tabs preserve drafts and work on desktop and mobile', async ({
   });
   await panel.getByRole('button', { name: 'Close panel' }).click();
   await expect(page).not.toHaveURL(/lead=/);
+  await expect(page.getByRole('searchbox', { name: 'Search leads', exact: true })).toBeVisible();
   await page.setViewportSize({ width: 390, height: 844 });
   await page.getByRole('link', { name: 'Avery Example', exact: true }).click();
   const sheet = page.getByRole('dialog', { name: 'Lead', exact: true });
@@ -1487,7 +1668,34 @@ test('lead panel tabs preserve drafts and work on desktop and mobile', async ({
   expect(errors).toEqual([]);
 });
 for (const layout of ['table', 'board']) {
-  test(`the lead slider and table resize smoothly in both directions (${layout})`, async ({
+  test(`assigning a lead updates the open ${layout} without closing its panel`, async ({
+    page,
+  }) => {
+    await page.goto(`/w/canadawide/leads?type=internet&layout=${layout}`);
+    const list = page.locator('[data-slot="lead-list"]');
+    const lead = list.getByRole('link', { name: 'Avery Example', exact: true });
+    const entry = list
+      .getByRole(layout === 'board' ? 'listitem' : 'row')
+      .filter({ has: page.getByRole('link', { name: 'Avery Example', exact: true }) });
+    await lead.click();
+    const panel = page.getByRole('complementary', { name: 'Lead', exact: true });
+    const assignee = panel.getByRole('combobox', { name: /^Assignee/ });
+    await expect(assignee).toBeEnabled();
+    const original = await assignee.inputValue();
+    const originalLabel = await assignee.locator('option:checked').textContent();
+
+    await assignee.selectOption({ label: 'Unassigned' });
+    await expect(entry).toContainText('Unassigned');
+    await assignee.selectOption({ label: 'Sam' });
+    await expect(entry).toContainText('Sam');
+    await expect(panel).toBeVisible();
+    await expect(page).toHaveURL(/lead=/);
+
+    await assignee.selectOption(original);
+    await expect(entry).toContainText(originalLabel?.replace(/ \(you\)$/, '') ?? 'Unassigned');
+  });
+
+  test(`the lead slider preserves the table and resizes the board smoothly (${layout})`, async ({
     page,
   }) => {
     const errors = trackErrors(page);
@@ -1495,7 +1703,10 @@ for (const layout of ['table', 'board']) {
     await page.goto(`/w/canadawide/leads?type=internet&layout=${layout}`);
     const list = page.locator('[data-slot="lead-list"]');
     await expect(page.getByRole('link', { name: 'Avery Example', exact: true })).toBeVisible();
-    const initialWidth = await list.evaluate((element) => element.getBoundingClientRect().width);
+    const initial = await list.evaluate((element) => {
+      const { x, y, width, height } = element.getBoundingClientRect();
+      return { x, y, width, height };
+    });
 
     async function sampleResize(slot: Locator) {
       return slot.evaluate(async (element) => {
@@ -1519,14 +1730,15 @@ for (const layout of ['table', 'board']) {
         if (motions.length === 0) throw new Error('The panel has no resize transition');
         for (const motion of motions) motion.pause();
         const durations = motions.map((motion) => Number(motion.effect?.getTiming().duration));
-        const widths = [0, 0.5, 1].map((fraction) => {
+        const boxes = [0, 0.5, 1].map((fraction) => {
           motions.forEach((motion, index) => {
             motion.currentTime = (durations[index] ?? 0) * fraction;
           });
-          return listElement.getBoundingClientRect().width;
+          const { x, y, width, height } = listElement.getBoundingClientRect();
+          return { x, y, width, height };
         });
         for (const motion of motions) motion.finish();
-        return { durations, widths };
+        return { durations, boxes };
       });
     }
 
@@ -1536,21 +1748,27 @@ for (const layout of ['table', 'board']) {
       const opening = await sampleResize(slot);
       expect(opening.durations.length, `Opening ${cycle + 1} has transitions`).toBeGreaterThan(0);
       expect(opening.durations.every((duration) => duration >= 350)).toBe(true);
-      expect(opening.widths[0], `Opening ${cycle + 1} narrows the table`).toBeGreaterThan(
-        opening.widths[1] ?? 0,
-      );
-      expect(opening.widths[1]).toBeGreaterThan(opening.widths[2] ?? 0);
-      expect(opening.widths[0]).toBeCloseTo(initialWidth, 0);
+      if (layout === 'table') {
+        expect(opening.boxes).toEqual([initial, initial, initial]);
+      } else {
+        expect(opening.boxes[0]?.width).toBeCloseTo(initial.width, 0);
+        expect(opening.boxes[0]?.width).toBeGreaterThan(opening.boxes[1]?.width ?? 0);
+        expect(opening.boxes[1]?.width).toBeGreaterThan(opening.boxes[2]?.width ?? 0);
+      }
       await expect(page.getByRole('heading', { name: 'Avery Example', exact: true })).toBeVisible();
       await page.getByRole('button', { name: 'Close panel' }).click();
       const closing = await sampleResize(slot);
       expect(closing.durations.every((duration) => duration >= 300)).toBe(true);
-      expect(closing.widths[0]).toBeLessThan(closing.widths[1] ?? Infinity);
-      expect(closing.widths[1]).toBeLessThan(closing.widths[2] ?? Infinity);
+      if (layout === 'table') {
+        expect(closing.boxes).toEqual([initial, initial, initial]);
+      } else {
+        expect(closing.boxes[0]?.width).toBeLessThan(closing.boxes[1]?.width ?? Infinity);
+        expect(closing.boxes[1]?.width).toBeLessThan(closing.boxes[2]?.width ?? Infinity);
+      }
       await expect(page).not.toHaveURL(/lead=/);
       await expect(slot).toHaveCount(0);
       expect(await list.evaluate((element) => element.getBoundingClientRect().width)).toBeCloseTo(
-        initialWidth,
+        initial.width,
         0,
       );
     }
@@ -1605,6 +1823,8 @@ test('board horizontal navigation stays at the bottom of the viewport', async ({
   const left = page.getByRole('button', { name: 'Scroll board left' });
   const right = page.getByRole('button', { name: 'Scroll board right' });
   await expect(controls).toBeVisible();
+  // The columns scroll within the board, never the entire page.
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(1100);
   await expect(left).toBeDisabled();
   await right.click();
   await expect.poll(() => board.evaluate((element) => element.scrollLeft)).toBeGreaterThan(200);
@@ -1689,7 +1909,7 @@ test('loading screens show layout skeletons until their data arrives', async ({
     await page.goto('/w/canadawide/dashboard');
     const status = await checkSkeleton('Loading the dashboard…');
     await expect(status.locator('[data-slot="skeleton"]').first()).toBeVisible();
-    await page.getByRole('button', { name: 'Switch to dark mode' }).click();
+    await changeAppearance(page, 'Dark');
     await page.screenshot({
       path: testInfo.outputPath('design-loading-dashboard.png'),
       animations: 'disabled',

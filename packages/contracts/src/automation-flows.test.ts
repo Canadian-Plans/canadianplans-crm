@@ -17,7 +17,7 @@ import {
   flowDefinitionSchema,
   flowDefinitionSchemaFor,
   flowDraftSchema,
-  flowHasLeadChangingStep,
+  flowNeedsLeadManage,
   generateFlowKey,
   isBuiltInAutomationKey,
   overlappingEmailFlows,
@@ -830,11 +830,11 @@ describe('trigger and step helpers', () => {
     ).toEqual(['internet', 'mobility', 'sim_order', 'partner_application', 'contact_message']);
   });
 
-  it('flowHasLeadChangingStep', () => {
-    expect(flowHasLeadChangingStep(builtInFlowDefinition('order_received').steps)).toBe(false);
-    expect(flowHasLeadChangingStep(fullCustomFlow.steps)).toBe(true);
+  it('flowNeedsLeadManage', () => {
+    expect(flowNeedsLeadManage(builtInFlowDefinition('order_received').steps)).toBe(false);
+    expect(flowNeedsLeadManage(fullCustomFlow.steps)).toBe(true);
     expect(
-      flowHasLeadChangingStep([
+      flowNeedsLeadManage([
         {
           id: 's_b',
           kind: 'if_else',
@@ -845,10 +845,40 @@ describe('trigger and step helpers', () => {
       ]),
     ).toBe(true);
     expect(
-      flowHasLeadChangingStep([
+      flowNeedsLeadManage([
         mailStep(),
         { id: 's_n', kind: 'notify_staff', toAssignee: true, actorIds: [], note: '' },
       ]),
+    ).toBe(false);
+    expect(
+      flowNeedsLeadManage([
+        {
+          id: 's_n',
+          kind: 'notify_staff',
+          toAssignee: true,
+          actorIds: [],
+          note: '',
+          includeDetails: true,
+        },
+      ]),
+    ).toBe(true);
+  });
+
+  it('a notification may go to an address outside the team alone, each named once', () => {
+    const withEmails = (emails: string[]) =>
+      flowDefinitionSchema.safeParse({
+        schemaVersion: 1,
+        trigger: { kind: 'lead_submitted', leadTypes: ['internet'], when: null },
+        steps: [
+          { id: 's_n', kind: 'notify_staff', toAssignee: false, actorIds: [], note: '', emails },
+        ],
+      }).success;
+    expect(withEmails(['desk@partner.example'])).toBe(true);
+    expect(withEmails([])).toBe(false);
+    expect(withEmails(['not an address'])).toBe(false);
+    expect(withEmails(['desk@partner.example', 'Desk@partner.example'])).toBe(false);
+    expect(
+      withEmails(['a', 'b', 'c', 'd', 'e', 'f'].map((name) => `${name}@partner.example`)),
     ).toBe(false);
   });
 
@@ -900,3 +930,57 @@ function customRow(
       : {}),
   };
 }
+
+describe('lead status changes', () => {
+  const transition = {
+    kind: 'stage_entered',
+    leadType: 'sim_order',
+    fromStage: 'pending',
+    stage: 'verified',
+    when: null,
+  } as const;
+  const event = { kind: 'stage_entered', leadType: 'sim_order', stage: 'verified' } as const;
+  const definition = (fromStage: string, stage: string) => ({
+    schemaVersion: 1,
+    trigger: { ...transition, fromStage, stage },
+    steps: [{ id: 's_mail0001', kind: 'send_email', template: 'information_needed' }],
+  });
+  it('requires an actual change and respects each end of the move', () => {
+    expect(triggerMatchesEvent(transition, event)).toBe(false);
+    expect(triggerMatchesEvent(transition, { ...event, previousStage: 'pending' })).toBe(true);
+    expect(triggerMatchesEvent(transition, { ...event, previousStage: 'on_hold' })).toBe(false);
+    const any = { ...transition, fromStage: 'any', stage: 'any' };
+    expect(triggerMatchesEvent(any, { ...event, previousStage: 'on_hold' })).toBe(true);
+    expect(triggerMatchesEvent(any, { ...event, previousStage: 'verified' })).toBe(false);
+    expect(
+      triggerMatchesEvent(any, { ...event, leadType: 'mobility', previousStage: 'pending' }),
+    ).toBe(false);
+    expect(triggerMatchesEvent(any, event)).toBe(false);
+  });
+  it('rejects impossible SIM order transitions and accepts either wildcard', () => {
+    for (const [from, to] of [
+      ['verified', 'pending'],
+      ['completed', 'any'],
+      ['on_hold', 'on_hold'],
+      ['any', 'incomplete'],
+      ['incomplete', 'cancelled'],
+    ] as const)
+      expect(flowDefinitionSchema.safeParse(definition(from, to)).success).toBe(false);
+    expect(flowDefinitionSchema.safeParse(definition('any', 'verified')).success).toBe(true);
+    expect(flowDefinitionSchema.safeParse(definition('verified', 'any')).success).toBe(true);
+  });
+  it('only warns on overlapping status-change mail', () => {
+    const mail = (from: string, to: string) => ({
+      key: from,
+      name: from,
+      enabled: true,
+      definition: flowDefinitionSchema.parse(definition(from, to)),
+    });
+    expect(
+      overlappingEmailFlows([mail('pending', 'verified'), mail('on_hold', 'verified')]),
+    ).toHaveLength(0);
+    expect(overlappingEmailFlows([mail('pending', 'verified'), mail('any', 'any')])).toHaveLength(
+      1,
+    );
+  });
+});

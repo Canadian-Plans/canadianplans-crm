@@ -53,12 +53,20 @@ import {
   type EmailRouteDependencies,
 } from './routes/email.js';
 
+import {
+  createAppRouter,
+  createDefaultAppRouteDependencies,
+  type AppRouteDependencies,
+} from './routes/apps.js';
+
 export interface CreateAppOptions {
   staff?: StaffRouteDependencies;
   website?: WebsiteRouteDependencies;
   /** Customer order tracking; by default the database stores with `TRACKING_HASH_SECRET`. */
   tracking?: TrackingRouteDependencies;
   jobs?: JobsRouteDependencies;
+  /** What connected apps do with leads (`/api/v1/apps`); by default the database stores. */
+  apps?: AppRouteDependencies;
   /** The manual intake check run; by default the database stores and `INTAKE_CHECK_WORKSPACE_ID`. */
   intakeCheck?: IntakeCheckRouteDependencies;
   email?: EmailRouteDependencies;
@@ -86,6 +94,10 @@ function adminCors(): RequestHandler {
         'access-control-expose-headers',
         'content-disposition, x-export-row-count, retry-after',
       );
+      // The browser asks once per address instead of before every call: the
+      // backend is a long way from staff, and each ask is a full round trip.
+      // Two hours is the most Chrome keeps.
+      if (req.method === 'OPTIONS') res.setHeader('access-control-max-age', '7200');
     }
     if (req.method === 'OPTIONS') {
       res.sendStatus(origin === allowedOrigin ? 204 : 403);
@@ -144,8 +156,12 @@ export function createLastResortErrorHandler(errorTracker: ErrorTracker): ErrorR
   return (error, req, res, _next) => {
     errorTracker.captureException(error, {
       requestId: req.id,
-      workspaceId: req.websiteContext?.workspaceId ?? paramWorkspaceId(req.params?.workspaceId),
-      actorId: req.staffSession?.actorId ?? req.websiteContext?.credentialId,
+      workspaceId:
+        req.websiteContext?.workspaceId ??
+        req.appContext?.workspaceId ??
+        paramWorkspaceId(req.params?.workspaceId),
+      actorId:
+        req.staffSession?.actorId ?? req.websiteContext?.credentialId ?? req.appContext?.keyId,
       route: req.path,
       release: process.env['RELEASE_SHA'] ?? 'unknown',
       environment: process.env['DEPLOYMENT_ENV'] ?? process.env['NODE_ENV'],
@@ -211,6 +227,8 @@ export function createApp(options: CreateAppOptions = {}): Express {
     '/api/v1/staff/workspaces/:workspaceId/ai/automations/revise',
     express.json({ limit: '96kb' }),
   );
+  // A site's logo is a data URL of up to 100,000 characters (SITE_LOGO_MAX_CHARS).
+  app.use('/api/v1/staff/workspaces/:workspaceId/branding', express.json({ limit: '128kb' }));
   app.use(express.json({ limit: '64kb' }));
   app.get('/api/v1/health', getHealth);
   app.get('/api/v1/ready', createReadyHandler(options.ping ?? pingDatabase));
@@ -253,6 +271,8 @@ export function createApp(options: CreateAppOptions = {}): Express {
     }),
   );
   app.use('/api/v1/website', createTrackingRouter(trackingDependencies));
+  // Connected apps (n8n and the like), server to server: their key is the only proof.
+  app.use('/api/v1/apps', createAppRouter(options.apps ?? createDefaultAppRouteDependencies()));
   app.use('/api/v1/email', createEmailRouter(emailDependencies));
   app.use(createLastResortErrorHandler(errorTracker));
 

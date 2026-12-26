@@ -6,6 +6,7 @@ import {
   LEAD_PROPERTY_OPERATORS,
   filterableLeadProperties,
   leadPropertyOperators,
+  type LeadPropertyOperator,
 } from './lead-properties';
 import {
   attributionSchema,
@@ -259,6 +260,53 @@ export function areValidLeadPropertyFilters(
   return filters.every((filter) => isValidLeadPropertyFilter(filter, leadType, catalog));
 }
 
+/**
+ * What a list's `where` may also name beside the site's properties: the
+ * lead's own source (its `source` label, exactly) and when it was received.
+ * No property has these keys. Only the inbox's reads take them (list, board,
+ * export, saved views); a flow's conditions and the dashboard do not.
+ */
+export const LEAD_OWN_FILTER_OPERATORS = {
+  source: ['in'],
+  createdAt: ['eq', 'gte', 'lte'],
+} as const satisfies Record<string, readonly LeadPropertyOperator[]>;
+export type LeadOwnFilterKey = keyof typeof LEAD_OWN_FILTER_OPERATORS;
+
+export function isLeadOwnFilterKey(key: string): key is LeadOwnFilterKey {
+  return Object.hasOwn(LEAD_OWN_FILTER_OPERATORS, key);
+}
+
+/**
+ * The start of a calendar day where staff are, with its offset
+ * (`2026-12-23T00:00:00+06:00`): the day they picked and the instant it
+ * began, so "received on" means the same leads for whoever opens the view.
+ */
+export const leadReceivedDaySchema = z.iso
+  .datetime({ offset: true })
+  .regex(/^\d{4}-\d{2}-\d{2}T00:00:00(?:Z|[+-]\d{2}:\d{2})$/, 'the start of a day');
+
+/** `isValidLeadPropertyFilter`, and the lead's own source and received day. */
+export function isValidLeadListFilter(
+  filter: LeadPropertyFilter,
+  leadType?: string,
+  catalog: PropertyCatalog = codePropertyCatalog,
+): boolean {
+  if (!isLeadOwnFilterKey(filter.key)) return isValidLeadPropertyFilter(filter, leadType, catalog);
+  const operators: readonly LeadPropertyOperator[] = LEAD_OWN_FILTER_OPERATORS[filter.key];
+  if (!operators.includes(filter.op)) return false;
+  return filter.key === 'source'
+    ? Array.isArray(filter.value) && filter.value.length > 0
+    : leadReceivedDaySchema.safeParse(filter.value).success;
+}
+
+export function areValidLeadListFilters(
+  filters: readonly LeadPropertyFilter[],
+  leadType?: string,
+  catalog: PropertyCatalog = codePropertyCatalog,
+): boolean {
+  return filters.every((filter) => isValidLeadListFilter(filter, leadType, catalog));
+}
+
 export function isValidLeadSort(
   sort: string,
   leadType?: string,
@@ -345,12 +393,14 @@ export type SearchWorkspaceLeadsRequest = z.infer<typeof searchWorkspaceLeadsReq
  * What the caller may do with this workspace's leads, so the admin shows only
  * the controls that will work: `contacts` — see names, emails, phones, form
  * details, notes and tasks (and search); `manage` — change stage, assignee and
- * contact details, write notes and tasks, move to the trash.
+ * contact details, write notes and tasks; `archive` — archive and restore.
  */
 export const leadAccessSchema = z.object({
   contacts: z.boolean(),
   manage: z.boolean(),
-  /** May open a sealed identity number (a SIN): owners only. Absent means no. */
+  /** May archive and restore leads (`lead.archive`). Absent (an older backend) means as `manage`. */
+  archive: z.boolean().optional(),
+  /** May open a sealed identity number (`sensitive.reveal`). Absent means no. */
   revealSensitive: z.boolean().optional(),
   /** May email the lead's customer (works leads, and the site can send mail). Absent means no. */
   emailCustomer: z.boolean().optional(),
@@ -485,12 +535,18 @@ export const leadTypeCountSchema = z.object({
   unopened: z.int().nonnegative().optional(),
   /** With the summary's `dueBy`: active leads of the type with an open task due by then. */
   followUpsDue: z.int().nonnegative().optional(),
+  /** With the summary's `usedProperties`: the properties at least one active lead of the type holds a value for. */
+  usedProperties: z.array(propertyKeySchema).optional(),
+  /** With the summary's `usedProperties`: the active leads' `source` labels, the most common first (at most 200). */
+  sources: z.array(z.string().min(1)).optional(),
 });
 export type LeadTypeCount = z.infer<typeof leadTypeCountSchema>;
 
 export const leadsSummaryQuerySchema = z.object({
   /** Also count each type's leads with a follow-up due on or before this day. */
   dueBy: leadDueBySchema.optional(),
+  /** Also name each type's properties that hold data and its sources, so the inbox offers only those. */
+  usedProperties: z.literal('1').optional(),
 });
 export type LeadsSummaryQuery = z.infer<typeof leadsSummaryQuerySchema>;
 

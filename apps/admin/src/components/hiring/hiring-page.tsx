@@ -3,10 +3,10 @@
 import { useState, type JSX } from 'react';
 import { ApplicationRecord } from './application-record';
 import { BriefcaseBusinessIcon } from 'lucide-react';
-import { EmptyState, Tabs, TabsContent } from '@canadian-plans/ui';
+import { Tabs, TabsContent } from '@canadian-plans/ui';
 
+import { EmptyState } from '../affect/empty-state-clean';
 import { holdsHiringRole } from '../nav-items';
-import { PageHeader } from '../page-header';
 import { useStaffSession } from '../staff-session-provider';
 import { ApplicationsView } from './applications-view';
 import { HiringToolbar, type ApplicationFilters, type ApplicationView } from './hiring-toolbar';
@@ -14,7 +14,7 @@ import { JobsView } from './jobs-view';
 
 /**
  * Hiring: the careers page's applications and the job posts it shows. Owners
- * and the Hiring role only; the backend checks `hiring.manage` again on every call, so this gate
+ * managers and agents; the backend checks `hiring.manage` again on every call, so this gate
  * only spares other roles a page that would refuse them.
  */
 export function HiringPage({
@@ -43,15 +43,11 @@ export function HiringPage({
   }
   return (
     <div className="flex min-w-0 flex-col gap-6">
-      <PageHeader
-        title="Hiring"
-        description="Job posts on the careers page and the applications they bring in."
-      />
       {!workspace || !canHire ? (
         <EmptyState
           icon={<BriefcaseBusinessIcon />}
-          title="Only owners and the Hiring role can see hiring"
-          description="Applications hold applicants' CVs and contact details, so only site owners and members with the Hiring role can open them."
+          title="Your role can't see hiring"
+          text="Applications hold applicants' CVs and contact details, so only owners, managers and agents can open them."
         />
       ) : (
         <Tabs value={tab} onValueChange={setTab}>
@@ -69,6 +65,7 @@ export function HiringPage({
               workspaceSlug={workspaceSlug}
               filters={filters}
               view={view}
+              onClearFilters={() => setFilters({})}
             />
           </TabsContent>
           <TabsContent value="jobs" className="pt-4">

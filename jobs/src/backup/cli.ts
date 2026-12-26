@@ -7,12 +7,14 @@ import {
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import { S3ArchiveWriter } from '../archive/archive-store.js';
+import { S3ArchiveReader, S3ArchiveWriter } from '../archive/archive-store.js';
 import { nodeRunCommand, type RunCommand } from '../archive/command.js';
 import { AgeCliEncryptor } from '../archive/encryptor.js';
 import { optionalEnv, optionalPositiveInteger, requiredEnv } from '../archive/env.js';
 import { AUTH_TABLES, PgDumpDatabaseExporter } from './pg-dump.js';
+import { S3StorageBucketSource } from './buckets.js';
 import {
+  BackupCoverageError,
   BackupIncompleteError,
   BackupSourceUnreadableError,
   BackupUploadVerificationError,
@@ -41,6 +43,23 @@ export interface BackupCliIo {
 /** A full database dump is one PUT; bounded well inside the workflow's time limit. */
 const ARCHIVE_WRITE_TIMEOUT_MS = 15 * 60_000;
 const STORAGE_READ_TIMEOUT_MS = 10 * 60_000;
+
+/**
+ * The Storage buckets a run must find: one that is gone fails it. The
+ * documents bucket is always one of them, and here the only one: this
+ * deployment never had GT Sales' `mobility-ids` and `blog-images`.
+ * `BACKUP_REQUIRED_BUCKETS` (comma-separated) adds others.
+ */
+function requiredBuckets(documentsBucket: string, env: NodeJS.ProcessEnv): string[] {
+  const configured = optionalEnv('BACKUP_REQUIRED_BUCKETS', env);
+  const names = configured
+    ? configured
+        .split(',')
+        .map((name) => name.trim())
+        .filter(Boolean)
+    : [];
+  return [...new Set([documentsBucket, ...names])];
+}
 
 function includeOrSkip(name: string, env: NodeJS.ProcessEnv): 'include' | 'skip' {
   const value = optionalEnv(name, env) ?? 'include';
@@ -84,11 +103,18 @@ export function buildBackupDependencies(
   };
 
   const authData = includeOrSkip('BACKUP_AUTH_DATA', env);
+  const bucketSweep = includeOrSkip('BACKUP_BUCKET_SWEEP', env);
+  // The shared file store needs the sweep's listing to see what is unchanged.
+  const fileStore = bucketSweep === 'include' ? includeOrSkip('BACKUP_FILE_STORE', env) : 'skip';
   const history = includeOrSkip('BACKUP_HISTORY', env);
   const maxSnapshotBytes = optionalPositiveInteger('BACKUP_MAX_SNAPSHOT_BYTES', env);
   const exclusions = [
     ...(authData === 'skip' ? ['auth_data_skipped_by_operator'] : []),
     ...(history === 'skip' ? ['supabase_migrations_skipped_by_operator'] : []),
+    ...(bucketSweep === 'skip' ? ['storage_bucket_sweep_skipped_by_operator'] : []),
+    ...(bucketSweep === 'include' && fileStore === 'skip'
+      ? ['file_store_skipped_by_operator']
+      : []),
   ];
 
   return {
@@ -98,6 +124,28 @@ export function buildBackupDependencies(
     archiveWriter: new S3ArchiveWriter(archiveConfig, fetchImpl, ARCHIVE_WRITE_TIMEOUT_MS),
     database: new PgDumpDatabaseExporter(sourceDatabaseUrl, run, { authData, history }, env),
     storageSource: new S3StorageSourceReader(storageConfig, fetchImpl, STORAGE_READ_TIMEOUT_MS),
+    // Every object of every bucket (GCS-138), with the same read-only use of
+    // the same Storage key.
+    ...(bucketSweep === 'include'
+      ? {
+          bucketSweep: {
+            source: new S3StorageBucketSource(storageConfig, fetchImpl, STORAGE_READ_TIMEOUT_MS),
+            documentsBucket: storageConfig.bucket,
+            requiredBuckets: requiredBuckets(storageConfig.bucket, env),
+          },
+        }
+      : {}),
+    // Only new or changed files are downloaded; each file is kept once in the
+    // archive's file store (file-store.ts). The environment's one B2 key
+    // reads too (owner decision 2026-11-06), which the refresh of a blob
+    // before its Object Lock lapses needs.
+    ...(fileStore === 'include'
+      ? {
+          fileStore: {
+            archiveReader: new S3ArchiveReader(archiveConfig, fetchImpl, ARCHIVE_WRITE_TIMEOUT_MS),
+          },
+        }
+      : {}),
     // An auth table that would dump silently empty under row security fails
     // the run like an app table, whenever auth data is part of the dump. Only
     // the two dumped auth tables are checked; the rest of auth is never read.
@@ -140,6 +188,8 @@ export function backupFailedLogLine(
       ? { missingOrMismatchedObjects: error.missingOrMismatchedObjects }
       : {}),
     ...(error instanceof BackupUploadVerificationError ? { missingKeys: error.missingKeys } : {}),
+    // `<bucket>/<opaque id>:<reason>` or `<bucket>:bucket_missing`; never a key.
+    ...(error instanceof BackupCoverageError ? { coverageProblems: error.problems } : {}),
   };
 }
 
@@ -160,6 +210,16 @@ export function backupCompletedLogLine(
     purgedObjectCount: summary.purgedObjectCount,
     missingObjectCount: summary.missingObjectCount,
     ...(summary.missingObjectCount > 0 ? { missingObjects: summary.missingObjects } : {}),
+    bucketCount: summary.bucketCount,
+    bucketObjectCount: summary.bucketObjectCount,
+    requiredObjectCount: summary.requiredObjectCount,
+    ...(summary.downloadedBytes === undefined
+      ? {}
+      : {
+          downloadedObjectCount: summary.downloadedObjectCount,
+          downloadedBytes: summary.downloadedBytes,
+          refreshedFileCount: summary.refreshedFileCount,
+        }),
     rowCountTables: summary.rowCountTables,
     durationMs: summary.durationMs,
   };

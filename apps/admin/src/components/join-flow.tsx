@@ -14,6 +14,10 @@ import {
   Label,
 } from '@canadian-plans/ui';
 
+import { useGoogleSignIn } from './google-sign-in';
+import { PhotoField } from './photo-field';
+import { useStaffPhotos } from './staff-photos';
+import { useStaffSession } from './staff-session-provider';
 import { checkJoin, getStaffWorkspaces, updateStaffProfile } from '../lib/api';
 import { firstWorkspacePath } from '../lib/auth-navigation';
 import { getStaffAuth, isStaffAuthConfigured } from '../lib/supabase-auth';
@@ -44,10 +48,15 @@ export function JoinFlow() {
   const [email, setEmail] = useState('');
   const [code, setCode] = useState('');
   const [name, setName] = useState('');
+  const [photo, setPhoto] = useState<string>();
+  const { setProfile } = useStaffSession();
+  const { reload: reloadPhotos } = useStaffPhotos();
   const [password, setPassword] = useState('');
   const [confirm, setConfirm] = useState('');
   const [message, setMessage] = useState<string>();
-  const [busy, setBusy] = useState(false);
+  const [submitting, setBusy] = useState(false);
+  const google = useGoogleSignIn(submitting, setMessage);
+  const busy = submitting || google.opening;
   const [resendIn, setResendIn] = useState(0);
   const [accessToken, setAccessToken] = useState<string>();
 
@@ -119,27 +128,41 @@ export function JoinFlow() {
       setMessage('The passwords do not match.');
       return;
     }
+    if (!photo) {
+      setMessage('Add your photo to continue.');
+      return;
+    }
     void run(async () => {
       if (!accessToken) throw new Error('Your session has ended. Start again.');
       const { error } = await getStaffAuth().updateUser({ password });
       if (error) throw error;
-      // Loading the sites accepts the invitation; the name is set after,
-      // on the membership that now exists.
+      // Loading the sites accepts the invitation; the name and photo are set
+      // after, on the membership that now exists. If that fails the account is
+      // still made, and the site asks for them again before it opens.
       const { workspaces } = await getStaffWorkspaces(accessToken);
-      if (workspaces.length > 0) await updateStaffProfile(accessToken, displayName);
+      if (workspaces.length > 0)
+        await updateStaffProfile(accessToken, { displayName, photo }).then(
+          () => {
+            setProfile({ displayName, hasPhoto: true });
+            reloadPhotos();
+          },
+          () => undefined,
+        );
       router.replace(firstWorkspacePath(workspaces));
     }, 'We could not finish setting up your account. Try again.');
   }
 
+  const progress: Record<Step, number> = { email: 1, code: 2, profile: 3 };
   const descriptions: Record<Step, string> = {
     email: 'Enter the email address your admin invited.',
     code: `We sent a 6-digit code to ${email}. It expires in 1 hour.`,
-    profile: 'Choose the name your team will see and a password.',
+    profile: 'Add the name and photo your team will see, and a password.',
   };
 
   return (
     <Card className="w-full max-w-sm">
       <CardHeader>
+        <p className="auth-progress">Step {progress[step]} of 3</p>
         <CardTitle asChild>
           <h1>Create your staff account</h1>
         </CardTitle>
@@ -147,24 +170,32 @@ export function JoinFlow() {
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
         {step === 'email' ? (
-          <form className="flex flex-col gap-4" onSubmit={submitEmail} aria-label="Your email">
-            <div className="flex flex-col gap-2">
-              <Label htmlFor="join-email">Email</Label>
-              <Input
-                id="join-email"
-                type="email"
-                autoComplete="email"
-                required
-                maxLength={254}
-                disabled={!configured || busy}
-                value={email}
-                onChange={(event) => setEmail(event.target.value)}
-              />
-            </div>
-            <Button type="submit" disabled={!configured || busy} className="w-full">
-              {busy ? 'Please wait…' : 'Send code'}
-            </Button>
-          </form>
+          <>
+            {google.button && !google.previewOnly && (
+              <p className="text-sm">
+                Choose the Google account that matches your invitation, or use an email code below.
+              </p>
+            )}
+            {google.button}
+            <form className="flex flex-col gap-4" onSubmit={submitEmail} aria-label="Your email">
+              <div className="flex flex-col gap-2">
+                <Label htmlFor="join-email">Email</Label>
+                <Input
+                  id="join-email"
+                  type="email"
+                  autoComplete="email"
+                  required
+                  maxLength={254}
+                  disabled={!configured || busy}
+                  value={email}
+                  onChange={(event) => setEmail(event.target.value)}
+                />
+              </div>
+              <Button type="submit" disabled={!configured || busy} className="w-full">
+                {submitting ? 'Please wait…' : 'Send code'}
+              </Button>
+            </form>
+          </>
         ) : null}
 
         {step === 'code' ? (
@@ -184,7 +215,7 @@ export function JoinFlow() {
               />
             </div>
             <Button type="submit" disabled={busy || code.length !== 6} className="w-full">
-              {busy ? 'Please wait…' : 'Verify'}
+              {submitting ? 'Please wait…' : 'Verify'}
             </Button>
             <Button type="button" variant="ghost" disabled={busy || resendIn > 0} onClick={resend}>
               {resendIn > 0 ? `Resend code in ${resendIn}s` : 'Resend code'}
@@ -194,6 +225,7 @@ export function JoinFlow() {
 
         {step === 'profile' ? (
           <form className="flex flex-col gap-4" onSubmit={submitProfile} aria-label="Your account">
+            <PhotoField name={name} photo={photo} disabled={busy} onChange={setPhoto} />
             <div className="flex flex-col gap-2">
               <Label htmlFor="join-name">Your name</Label>
               <Input
@@ -235,7 +267,7 @@ export function JoinFlow() {
               />
             </div>
             <Button type="submit" disabled={busy} className="w-full">
-              {busy ? 'Please wait…' : 'Finish'}
+              {submitting ? 'Please wait…' : 'Finish'}
             </Button>
           </form>
         ) : null}

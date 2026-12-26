@@ -10,9 +10,10 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import type { StaffWorkspace } from '@canadian-plans/contracts';
+import type { SiteBranding, StaffProfile, StaffWorkspace } from '@canadian-plans/contracts';
 
 import { BackendError, getStaffWorkspaces } from '../lib/api';
+import { clearReferenceReads } from '../lib/reference-reads';
 import { e2eStaffBearer } from '../lib/e2e-session';
 import { getStaffAuth, isStaffAuthConfigured } from '../lib/supabase-auth';
 
@@ -23,10 +24,16 @@ interface StaffSessionState {
   accessToken?: string;
   email?: string;
   workspaces: readonly StaffWorkspace[];
+  /** The name and photo they have given; absent when the CRM did not say. */
+  profile?: StaffProfile;
   reason?: string;
   /** The error that put the session in `error`, for `describeError` and `isRetryable`. */
   failure?: unknown;
   refreshWorkspaces(): Promise<void>;
+  /** After Settings → Branding saves: the one site's branding, changed in place (no reload). */
+  setWorkspaceBranding(workspaceId: string, branding: SiteBranding): void;
+  /** After the person saved their name or photo, changed in place (no reload). */
+  setProfile(profile: StaffProfile): void;
   /** After `error`: ask for the sites again with the same sign-in. */
   retry(): Promise<void>;
   signOut(): Promise<void>;
@@ -61,11 +68,20 @@ const StaffSessionContext = createContext<StaffSessionState | undefined>(undefin
 export function StaffSessionProvider({ children }: { children: ReactNode }) {
   const [status, setStatusState] = useState<SessionStatus>('loading');
   const [accessToken, setAccessToken] = useState<string>();
+  useEffect(() => clearReferenceReads, [accessToken]);
   const [email, setEmail] = useState<string>();
   const [workspaces, setWorkspaces] = useState<readonly StaffWorkspace[]>([]);
+  const [profile, setProfile] = useState<StaffProfile>();
   const [reason, setReason] = useState<string>();
   const [failure, setFailure] = useState<unknown>();
   const generation = useRef(0);
+  // getSession and the initial auth event can announce the same session
+  // while its workspace request is still waiting for the server.
+  const pending = useRef<{
+    token: string;
+    userId: string | undefined;
+    generation: number;
+  }>(undefined);
   // The sign-in of a site check that failed, so `retry` can ask again with it.
   const failedLoad = useRef<{ token: string; userId?: string; userEmail?: string }>(undefined);
   // The signed-in user, so a token refresh for the same person only swaps the
@@ -85,6 +101,7 @@ export function StaffSessionProvider({ children }: { children: ReactNode }) {
   const load = useCallback(
     async (token: string, userId?: string, userEmail?: string) => {
       const requestGeneration = ++generation.current;
+      pending.current = { token, userId, generation: requestGeneration };
       signedInUser.current = undefined;
       setAccessToken(undefined);
       setEmail(undefined);
@@ -97,6 +114,7 @@ export function StaffSessionProvider({ children }: { children: ReactNode }) {
         setAccessToken(token);
         setEmail(userEmail ?? emailFromToken(token));
         setWorkspaces(result.workspaces);
+        setProfile(result.profile);
         setReason(undefined);
         setFailure(undefined);
         signedInUser.current = userId;
@@ -114,6 +132,8 @@ export function StaffSessionProvider({ children }: { children: ReactNode }) {
           ...(userEmail !== undefined ? { userEmail } : {}),
         };
         setStatus('error');
+      } finally {
+        if (pending.current?.generation === requestGeneration) pending.current = undefined;
       }
     },
     [setStatus],
@@ -141,6 +161,16 @@ export function StaffSessionProvider({ children }: { children: ReactNode }) {
     });
     const listener = auth.onAuthStateChange((_event, nextSession) => {
       if (!current) return;
+      const active = pending.current;
+      if (
+        nextSession &&
+        active &&
+        active.generation === generation.current &&
+        active.token === nextSession.access_token &&
+        active.userId === nextSession.user?.id
+      ) {
+        return;
+      }
       const sameUser =
         nextSession?.user?.id !== undefined &&
         statusRef.current === 'signed_in' &&
@@ -175,6 +205,11 @@ export function StaffSessionProvider({ children }: { children: ReactNode }) {
   const refreshWorkspaces = useCallback(async () => {
     if (accessToken) await load(accessToken, signedInUser.current, email);
   }, [accessToken, email, load]);
+  const setWorkspaceBranding = useCallback((workspaceId: string, branding: SiteBranding) => {
+    setWorkspaces((current) =>
+      current.map((site) => (site.id === workspaceId ? { ...site, branding } : site)),
+    );
+  }, []);
   const retry = useCallback(async () => {
     const failed = failedLoad.current;
     if (failed) await load(failed.token, failed.userId, failed.userEmail);
@@ -197,13 +232,28 @@ export function StaffSessionProvider({ children }: { children: ReactNode }) {
       accessToken,
       ...(email !== undefined ? { email } : {}),
       workspaces,
+      ...(profile !== undefined ? { profile } : {}),
       reason,
       failure,
       refreshWorkspaces,
+      setWorkspaceBranding,
+      setProfile,
       retry,
       signOut,
     }),
-    [status, accessToken, email, workspaces, reason, failure, refreshWorkspaces, retry, signOut],
+    [
+      status,
+      accessToken,
+      email,
+      workspaces,
+      profile,
+      reason,
+      failure,
+      refreshWorkspaces,
+      setWorkspaceBranding,
+      retry,
+      signOut,
+    ],
   );
 
   return <StaffSessionContext.Provider value={value}>{children}</StaffSessionContext.Provider>;

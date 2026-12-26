@@ -1,16 +1,20 @@
 import { sql, type SQL } from 'drizzle-orm';
 import { contextWorkspaceId, type TenantTransaction } from '@canadian-plans/db';
 import {
+  CUSTOM_PROPERTY_KEY_PREFIX,
+  ORDER_PROPERTY_KEYS,
   attributionSchema,
   isOrderLeadType,
   leadContactSchema,
   leadCountdownField,
   leadFieldCatalog,
   leadFormSchema,
+  leadProperty,
   leadStageSchema,
   leadStatusSchema,
   leadTypeEntry,
   leadTypeSchema,
+  orderStorageKey,
   type LeadBoardColumn,
   type LeadDetail,
   type LeadListItem,
@@ -20,7 +24,7 @@ import {
 } from '@canadian-plans/contracts';
 import { z } from 'zod';
 import { toLeadOrder } from './order.js';
-import { deriveSource } from './source.js';
+import { deriveSource, sourceLabelSql } from './source.js';
 import {
   type LeadFilters,
   calendarDay,
@@ -155,14 +159,14 @@ export const LEAD_TIMESTAMPS = sql.join(
   sql`, `,
 );
 
-/** Active (open or in-progress) tasks per lead, joined laterally so only the rows actually returned pay for it. */
+/** Unfinished tasks per lead, joined laterally so only the rows actually returned pay for it. */
 export const OPEN_TASK_SUMMARY = sql.raw(`
   left join lateral (
     select count(*)::int as open_count, min(task.due_at) as next_due
     from app.lead_tasks task
     where task.workspace_id = l.workspace_id
       and task.lead_id = l.id
-      and task.status in ('open', 'in_progress')
+      and task.status in ('backlog', 'open', 'in_progress', 'in_review')
   ) t on true
 `);
 
@@ -508,7 +512,7 @@ export async function selectLeadSummary(
             select 1 from app.lead_tasks due
             where due.workspace_id = l.workspace_id
               and due.lead_id = l.id
-              and due.status in ('open', 'in_progress')
+              and due.status in ('backlog', 'open', 'in_progress', 'in_review')
               and due.due_at < ${dueCutoff(dueBy)}
           )
       )::int`
@@ -550,6 +554,90 @@ export async function selectLeadSummary(
       })),
     archived: rows.reduce((sum, row) => sum + row.trashed, 0),
   };
+}
+
+/**
+ * The catalogue key a stored field is read under, or `undefined` for a field
+ * no property names (a form's unmodelled keys).
+ */
+function propertyKeyOf(storage: string, field: string): string | undefined {
+  switch (storage) {
+    case 'form':
+      return leadProperty(field)?.key;
+    case 'order':
+      return ORDER_PROPERTY_KEYS.find((key) => orderStorageKey(key) === field);
+    default:
+      return field.startsWith(CUSTOM_PROPERTY_KEY_PREFIX) ? field : undefined;
+  }
+}
+
+/**
+ * The properties that hold a value on at least one active lead, per lead
+ * type, for the transaction's own site. A null or blank value is no data, as
+ * the `empty` filter reads it. An order field counts only when it is stored:
+ * its default is the same on every lead, so filtering by it finds nothing out.
+ * Binds nothing, as `selectLeadSummary`.
+ */
+export async function selectUsedProperties(
+  tx: TenantTransaction,
+): Promise<ReadonlyMap<string, string[]>> {
+  const rows = await tx.execute<{
+    [key: string]: unknown;
+    leadType: string;
+    storage: string;
+    field: string;
+  }>(sql`
+    select distinct l.lead_type as "leadType", stored.storage, entry.key as field
+    from app.leads l
+    cross join lateral (
+      values
+        ('form', l.payload -> 'payload'),
+        ('custom', l.custom_values),
+        ('order', l.order_details)
+    ) stored (storage, fields)
+    cross join lateral jsonb_each_text(
+      case when jsonb_typeof(stored.fields) = 'object' then stored.fields else '{}'::jsonb end
+    ) entry
+    where l.workspace_id = ${contextWorkspaceId}
+      and l.deleted_at is null
+      and l.customer_data_restricted_at is null
+      and btrim(entry.value) <> ''
+  `);
+  const used = new Map<string, string[]>();
+  for (const row of rows) {
+    const key = propertyKeyOf(row.storage, row.field);
+    if (!key) continue;
+    const keys = used.get(row.leadType);
+    if (keys) keys.push(key);
+    else used.set(row.leadType, [key]);
+  }
+  for (const keys of used.values()) keys.sort();
+  return used;
+}
+
+/** The most source labels the summary names per type. */
+const SUMMARY_SOURCES_MAX = 200;
+
+/** Each type's source labels on active leads, the most common first. Binds nothing, as `selectLeadSummary`. */
+export async function selectLeadSources(
+  tx: TenantTransaction,
+): Promise<ReadonlyMap<string, string[]>> {
+  const rows = await tx.execute<{ [key: string]: unknown; leadType: string; source: string }>(sql`
+    select l.lead_type as "leadType", ${sourceLabelSql(sql`l.attribution`)} as source
+    from app.leads l
+    where l.workspace_id = ${contextWorkspaceId}
+      and l.deleted_at is null
+      and l.customer_data_restricted_at is null
+    group by 1, 2
+    order by 1, count(*) desc, 2
+  `);
+  const sources = new Map<string, string[]>();
+  for (const row of rows) {
+    const labels = sources.get(row.leadType) ?? [];
+    if (labels.length < SUMMARY_SOURCES_MAX) labels.push(row.source);
+    sources.set(row.leadType, labels);
+  }
+  return sources;
 }
 
 export interface LeadStats {

@@ -46,7 +46,7 @@ repository.
    commission), configured per business.
 4. Websites are outside the product, each in its own repository, calling the
    API with a site key.
-5. Multi-factor sign-in is off in every deployment.
+5. Multi-factor sign-in is per deployment (`STAFF_MFA_REQUIRED`), off for Canadian Plans (2026-12-23).
 6. The same person on several sites of one business is merged by email;
    businesses never share customers (each has its own database).
 7. Only GT Sales' data is live.
@@ -127,6 +127,9 @@ package names.
 | 7 Dec 2026  | The customer signs in directly from the link, which remains reusable until expiry.                                                        |
 | 7 Dec 2026  | Link sessions allow viewing and document uploads. Changing details requires an emailed code.                                              |
 | 7 Dec 2026  | Order links expire after 30 days or when the order completes or is cancelled. Each click grants a 30-minute session.                      |
+| 2026-12-22  | Staff sign-in asks for an authenticator code (`STAFF_MFA_REQUIRED`), replacing 2026-10-25.                                                |
+| 2026-12-22  | No SIN is kept in plain text: the old admin's copy stops and is removed once its sealed copy is proven (0067).                            |
+| 2026-12-23  | Authenticator codes are not needed: `STAFF_MFA_REQUIRED` stays unset and joining no longer sets one up.                                   |
 
 ## 2. Sources
 
@@ -238,7 +241,8 @@ signs that path too.
 
 ### 5.7 Staff auth and roles
 
-Supabase Auth, email and password, no authenticator step. Roles: `owner`,
+Supabase Auth, email and password, then an authenticator code where
+`STAFF_MFA_REQUIRED=1`. Roles: `owner`,
 `leads`, `orders`, `partners`, `finance`, `content`, `viewer`, `hiring`
 (Hiring only, added 13 Dec 2026). Recovery of a
 locked-out owner goes through the Supabase Auth dashboard.
@@ -253,8 +257,8 @@ A SIN (CanadaWide mobility) is sealed with `cipher.ts` (AES-256-GCM, key
 `SENSITIVE_FIELDS_KEY` held only by the backend) on intake; shown as
 `*** *** 123`; a full reveal needs `sensitive.reveal` and writes an audit
 event. Documents: private bucket, signed URLs, audited downloads.
-CanadaWide's `public.mobility_id_uploads` (SINs in plain text) are not
-imported.
+CanadaWide's older SINs were sealed out of `public.mobility_id_uploads`
+(migration 0067); its ID photos are copied onto their leads as documents.
 
 ### 5.10 Left out or optional
 
@@ -285,14 +289,14 @@ views, plans and Archive, order tools and customer email, Get Canada Sim's
 orders and customer tracking, the source report and the intake check,
 automation flows, and Ask AI. Not finished:
 
-| Work                                                | State                                                                                   |
-| --------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| CanadaWide's ID step through the CRM                | Built; waits for `CRM_ID_STEP=on` on CanadaWide.                                        |
-| CanadaWide's staff cutover and the cutover clean-up | Waits for the owner's day; then drop the 0002 mirror and the identity mirror functions. |
-| Retiring the old Get Canada Sim admin               | The owner's call; then drop the 0041 mirror.                                            |
-| Cross-site inbox, contact page, split and merge     | Not started.                                                                            |
-| Modelling `partner_application`, `contact_message`  | Not started.                                                                            |
-| Backups' restore drill                              | Not recorded as done.                                                                   |
+| Work                                               | State                                                                             |
+| -------------------------------------------------- | --------------------------------------------------------------------------------- |
+| CanadaWide's ID step through the CRM               | Built; waits for `CRM_ID_STEP=on` on CanadaWide.                                  |
+| CanadaWide's cutover clean-up                      | Staff moved on 2026-12-24; drop the 0002 and identity mirrors with the old admin. |
+| Retiring the old Get Canada Sim admin              | The owner's call; then drop the 0041 mirror.                                      |
+| Cross-site inbox, contact page, split and merge    | Not started.                                                                      |
+| Modelling `partner_application`, `contact_message` | Not started.                                                                      |
+| Backups' restore drill                             | Not recorded as done.                                                             |
 
 The full list with owner steps is [HANDOFF.md](HANDOFF.md) §3 and §4.
 
@@ -384,7 +388,10 @@ longer usable is skipped whole and marked "Needs attention". R7: an if/else is
 the last step of its sequence. R8: flow moves chain at most 3 deep, never the
 same flow twice. R9: staff notification mail goes to the member's sign-in
 address recorded at sign-in, never shown. R10: the canvas is `@xyflow/react`
-with our own auto-layout plus a list view. Controller ruling (2026-10-31): a
+with our own auto-layout plus a list view. **O7, O11 and R10 are superseded
+(2026-12-23):** Takib asked for the automation screens to be rethought from
+scratch for ease of use; the canvas is gone, and an automation is one list of
+sentences, read and edited from top to bottom. Controller ruling (2026-10-31): a
 rescued checkout moved into a closing stage stays unsubmitted and fires
 nothing; if the customer then submits it, it is submitted afresh at Pending
 (SIM order) or the first stage (other types).
@@ -393,7 +400,7 @@ nothing; if the customer then submits it, it is submitted afresh at Pending
 `chain_too_deep` while its emails still go. P6: a resumed run's chain comes from
 `parent_run_id`. P7: every bulk change to waits and
 timers claims rows `FOR UPDATE SKIP LOCKED`. P8: a staff notification job
-carries no address. P10: the empty draft. P11: no flow sends `tracking_code`.
+carries no member's address (one the step itself names is dropped once sent). P10: the empty draft. P11: no flow sends `tracking_code`.
 P12: unknown fill-ins refused; unusable properties are a site issue. P13: at
 most 50 site-made templates, counted under a lock. P14: the 50-flow count
 under an advisory lock. P15: changes are audited, draft saves are not. P17:
@@ -446,7 +453,8 @@ member names; AUTH-11 receipts and expired proposals leave the 100-row cap.
 Engine: ENG-1 a Test run mails only the caller's own address; ENG-2 a flow
 set off by an automation runs at most 3 times per lead in a rolling day; ENG-3 the switch-off advisory lock;
 ENG-4 overdue work on a site the scheduler does not list is logged and
-alerted; ENG-5 flows are matched inside the write and run after it commits;
+alerted; ENG-5 flows are matched inside the write and run after it commits (a website
+submit answers without waiting for them: `background-work.ts`);
 ENG-6 archiving a lead cancels its waits and timers; ENG-7 a stay timer fires
 only while its entry is the latest move (migration 0023); ENG-8 runs act as
 the scheduler once the activator has left; ENG-9 the tick drains in passes and
@@ -469,6 +477,12 @@ signing key Ask AI is off. B7: a daily budget on file bytes sent to the
 model. B8: a follow-up question has two to five choices of at most 80
 characters, and a picked choice is never a confirmation. C13: the chats of a
 member gone from a site for 30 days are deleted.
+
+**Three roles (2026-12-24).** The owner asked for three roles instead of
+eight: Owner, Manager and Agent. An agent works leads and hiring, opens ID
+files, approves documents and sees SINs. A manager also archives leads, edits
+plans, and invites and removes agents. Excel export, money, settings and
+changing roles stay with the owner. This replaces "SINs are owner only".
 
 **Audit of 21 Nov 2026.** Issues #81 to #114, all fixed in PR #115; a code
 comment that cites one of those numbers refers to that audit.

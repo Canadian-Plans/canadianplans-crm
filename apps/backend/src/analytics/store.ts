@@ -1,6 +1,11 @@
+import { orderLeadTypes } from '@canadian-plans/types';
+import type { CentralSalesRequest } from '@canadian-plans/contracts';
 import { sql, type SQL } from 'drizzle-orm';
 import {
+  ANALYTICS_ARRIVALS_TIME_ZONE,
   ANALYTICS_LOST_STAGES,
+  ANALYTICS_NOT_SOLD_STAGES,
+  ANALYTICS_OPEN_AGE_BUCKETS,
   ANALYTICS_TOP_LIMIT,
   ANALYTICS_WON_STAGES,
   analyticsExcludedFromNew,
@@ -12,12 +17,18 @@ import {
   leadTypeSchema,
   type AnalyticsCompare,
   type AnalyticsGroup,
+  type AnalyticsOpenAgeKey,
   type AnalyticsResponse,
   type LeadAssigneeFilter,
   type LeadPropertyFilter,
   type PropertyCatalog,
 } from '@canadian-plans/contracts';
-import { contextWorkspaceId, withTenantTx, type DatabaseClient } from '@canadian-plans/db';
+import {
+  contextWorkspaceId,
+  statementTimeoutMs,
+  withTenantTx,
+  type DatabaseClient,
+} from '@canadian-plans/db';
 import { z } from 'zod';
 
 import { QUEUE_ROWS } from '../documents/review-queue.js';
@@ -116,7 +127,8 @@ function stagePairs(table: Record<string, readonly string[]>, type: SQL, stage: 
     : sql`(${type}, ${stage}) in (${sql.join(pairs, sql`, `)})`;
 }
 
-const EXCLUDED_FROM_NEW: Record<string, readonly string[]> = Object.fromEntries(
+/** Stages a lead of each type is not counted as new in. */
+export const EXCLUDED_FROM_NEW: Record<string, readonly string[]> = Object.fromEntries(
   Object.keys(leadTypeCatalog).map((leadType) => [leadType, analyticsExcludedFromNew(leadType)]),
 );
 
@@ -157,6 +169,8 @@ const rowSchema = z.object({
     withinDay: count,
     never: count,
   }),
+  arrivals: z.array(z.object({ weekday: count, hour: count, total: count })),
+  open_age: z.array(z.object({ key: z.string(), total: count })),
   partners: z.array(z.object({ code: z.string(), name: z.string().nullable(), total: count })),
   plans: z.array(
     z.object({ planId: z.string().nullable(), name: z.string().nullable(), total: count }),
@@ -173,7 +187,8 @@ const rowSchema = z.object({
 export class DatabaseAnalyticsStore implements AnalyticsStore {
   constructor(private readonly database: AnalyticsDatabase = { withTenantTx }) {}
 
-  analytics(input: AnalyticsInput): Promise<AnalyticsFigures> {
+  /** The same query is used by the disposable database plan check. */
+  static buildQuery(input: AnalyticsInput) {
     const comparison = comparisonRange(input.from, input.to, input.compare);
     const today = input.today ?? new Date().toISOString().slice(0, 10);
     // An empty range when there is no comparison, so its sums are zero.
@@ -188,6 +203,17 @@ export class DatabaseAnalyticsStore implements AnalyticsStore {
     const wonEntry = stagePairs(ANALYTICS_WON_STAGES, sql`l.lead_type`, sql`a.data ->> 'to'`);
     const lost = stagePairs(ANALYTICS_LOST_STAGES, sql`l.lead_type`, sql`l.stage`);
     const excluded = stagePairs(EXCLUDED_FROM_NEW, sql`l.lead_type`, sql`l.stage`);
+    const notSold = stagePairs(ANALYTICS_NOT_SOLD_STAGES, sql`l.lead_type`, sql`l.stage`);
+    // Oldest first, so the first bucket whose start has passed is the lead's.
+    const ageKey = sql.join(
+      [...ANALYTICS_OPEN_AGE_BUCKETS]
+        .reverse()
+        .map(
+          (bucket) =>
+            sql`when created_at <= now() - make_interval(days => ${bucket.fromDays}::int) then ${bucket.key}`,
+        ),
+      sql` `,
+    );
 
     const filters: SQL[] = [];
     if (input.leadType !== undefined) filters.push(sql`b.lead_type = ${input.leadType}`);
@@ -225,6 +251,7 @@ export class DatabaseAnalyticsStore implements AnalyticsStore {
           (${won}) as won,
           (${lost}) as lost,
           (${excluded}) as excluded,
+          (${won} or ${notSold}) as closed,
           case when ${won} then coalesce((
             select min(a.created_at) from app.lead_activities a
             where a.workspace_id = l.workspace_id and a.lead_id = l.id
@@ -299,7 +326,7 @@ export class DatabaseAnalyticsStore implements AnalyticsStore {
         select t.assigned_actor_id, t.due_at
         from app.lead_tasks t
         join filtered f on f.id = t.lead_id
-        where t.workspace_id = ${contextWorkspaceId} and t.status in ('open', 'in_progress') and t.due_at is not null
+        where t.workspace_id = ${contextWorkspaceId} and t.status in ('backlog', 'open', 'in_progress', 'in_review') and t.due_at is not null
       )
       select
         (select count(*) from filtered where in_current and not excluded) as new_current,
@@ -417,7 +444,9 @@ export class DatabaseAnalyticsStore implements AnalyticsStore {
           )
           from (
             select (
-              select greatest(extract(epoch from (min(a.created_at) - f.created_at)) / 3600, 0)::float8
+              -- greatest() skips nulls: without the case, a lead nobody worked would read as 0 hours.
+              select case when min(a.created_at) is not null then
+                greatest(extract(epoch from (min(a.created_at) - f.created_at)) / 3600, 0)::float8 end
               from app.lead_activities a
               where a.workspace_id = ${contextWorkspaceId} and a.lead_id = f.id
                 and a.kind in ('note', 'status_change', 'edit')
@@ -426,6 +455,25 @@ export class DatabaseAnalyticsStore implements AnalyticsStore {
             from filtered f where f.in_current and not f.excluded
           ) r
         ) as first_response,
+        (
+          select coalesce(json_agg(json_build_object(
+            'weekday', h.weekday, 'hour', h.hour, 'total', h.total
+          ) order by h.weekday, h.hour), '[]'::json)
+          from (
+            select extract(isodow from f.created_at at time zone ${ANALYTICS_ARRIVALS_TIME_ZONE})::int as weekday,
+              extract(hour from f.created_at at time zone ${ANALYTICS_ARRIVALS_TIME_ZONE})::int as hour,
+              count(*) as total
+            from filtered f where f.in_current and not f.excluded
+            group by 1, 2
+          ) h
+        ) as arrivals,
+        (
+          select coalesce(json_agg(json_build_object('key', o.key, 'total', o.total)), '[]'::json)
+          from (
+            select case ${ageKey} else 'under_1' end as key, count(*) as total
+            from filtered where not closed group by 1
+          ) o
+        ) as open_age,
         (
           select coalesce(json_agg(json_build_object('code', p.code, 'name', p.name, 'total', p.total)
             order by p.total desc, p.code), '[]'::json)
@@ -519,11 +567,18 @@ export class DatabaseAnalyticsStore implements AnalyticsStore {
         ) as team
     `;
 
-    return this.database.withTenantTx(input, async (tx) => {
+    return { statement, comparison };
+  }
+
+  analytics(input: AnalyticsInput): Promise<AnalyticsFigures> {
+    const { statement, comparison } = DatabaseAnalyticsStore.buildQuery(input);
+    const scope = {
+      workspaceId: input.workspaceId,
+      actorId: input.actorId,
+      [statementTimeoutMs]: input.queryTimeoutMs ?? 10_000,
+    };
+    return this.database.withTenantTx(scope, async (tx) => {
       await tx.execute(sql`set transaction read only`);
-      await tx.execute(
-        sql`select set_config('statement_timeout', ${String(input.queryTimeoutMs ?? 10_000)}, true)`,
-      );
       const [raw] = await tx.execute<{ [key: string]: unknown }>(statement);
       const row = rowSchema.parse(raw);
       const previous = <T>(value: T): T | null => (comparison ? value : null);
@@ -561,6 +616,14 @@ export class DatabaseAnalyticsStore implements AnalyticsStore {
           withinDay: row.first_response.withinDay,
           never: row.first_response.never,
         },
+        arrivals: row.arrivals,
+        // Every bucket, in order, so an empty one shows as a gap and not a jump.
+        openAge: ANALYTICS_OPEN_AGE_BUCKETS.map(
+          ({ key }): { key: AnalyticsOpenAgeKey; total: number } => ({
+            key,
+            total: row.open_age.find((entry) => entry.key === key)?.total ?? 0,
+          }),
+        ),
         partners: row.partners,
         mix: {
           plans: row.plans.map((entry) => ({
@@ -593,4 +656,45 @@ export class DatabaseAnalyticsStore implements AnalyticsStore {
 export function withoutMoney(figures: AnalyticsFigures): AnalyticsFigures {
   const { commission: _commission, commissionTrend: _trend, ...rest } = figures;
   return rest;
+}
+
+// Same UTC window, excluded stages and first-win fallback as buildQuery above.
+// Aggregate counts only. No contacts, commissions or order values leave Postgres.
+export function readSiteCounts(actorId: string, workspaceId: string, filter: CentralSalesRequest) {
+  const won = stagePairs(ANALYTICS_WON_STAGES, sql`l.lead_type`, sql`l.stage`);
+  const entry = stagePairs(ANALYTICS_WON_STAGES, sql`l.lead_type`, sql`a.data ->> 'to'`);
+  const excluded = stagePairs(EXCLUDED_FROM_NEW, sql`l.lead_type`, sql`l.stage`);
+  const from = utc(filter.from);
+  const end = utc(filter.to, 1);
+  const orders = sql.join(
+    orderLeadTypes.map((t) => sql`${t}`),
+    sql`, `,
+  );
+  return withTenantTx({ actorId, workspaceId, [statementTimeoutMs]: 10000 }, async (tx) => {
+    await tx.execute(sql`set transaction read only`);
+    const [row] = await tx.execute(sql`
+     with metrics as materialized (
+       select l.lead_type in (${orders}) as is_order,
+         (l.created_at>=${from} and l.created_at<${end} and not (${excluded})) as is_new,
+         case when ${won} then coalesce((
+           select min(a.created_at) from app.lead_activities a
+           where a.workspace_id=l.workspace_id and a.lead_id=l.id
+             and a.kind='status_change' and ${entry}
+         ),l.created_at) end as won_at
+       from app.leads l
+       where l.workspace_id=${contextWorkspaceId} and l.deleted_at is null and l.customer_data_restricted_at is null
+         and ${filter.status === 'all' ? sql`true` : sql`l.status=${filter.status}`}
+         and (l.created_at>=${from} and l.created_at<${end} or ${won})
+     )
+     select count(*) filter(where is_new) as leads,
+       count(*) filter(where is_new and is_order) as orders,
+       count(*) filter(where won_at>=${from} and won_at<${end}) as won,
+       count(*) filter(where is_order and won_at>=${from} and won_at<${end}) as sales
+     from metrics
+   `);
+    return {
+      workspaceId,
+      ...z.object({ leads: count, orders: count, won: count, sales: count }).parse(row),
+    };
+  });
 }
