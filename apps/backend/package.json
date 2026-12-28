@@ -15,7 +15,7 @@
     "@canadian-plans/db": "workspace:*",
     "@canadian-plans/jobs": "workspace:*",
     "@canadian-plans/types": "workspace:*",
-    "@supabase/supabase-js": "2.120.1",
+    "@supabase/supabase-js": "2.121.0",
     "ai": "7.1.16",
     "drizzle-orm": "catalog:",
     "express": "5.3.0",
