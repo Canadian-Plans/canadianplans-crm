@@ -47,9 +47,9 @@ the notes below.
 
 ## Migrations
 
-**On this deployment** 0000 to 0058 are applied, except 0041, which is left
-out on purpose: 58 tracker rows since 2026-12-13. 0059 to 0079 are not applied
-yet; [CANADIAN_PLANS.md](../CANADIAN_PLANS.md) item 7 has their order. In the
+**On this deployment** 0000 to 0079 are applied, except 0041, which is left
+out on purpose: 79 tracker rows since 2026-12-28.
+[CANADIAN_PLANS.md](../CANADIAN_PLANS.md) item 7 has the dates. In the
 table and the notes below, the dates and tracker counts for 0044 to 0058, and
 every "not applied" about them, are the GT Sales deployment's.
 
@@ -97,21 +97,21 @@ every "not applied" about them, are the GT Sales deployment's.
 | 0056         | The application rejection email template key                                                                                                                    | 2026-12-13              |
 | 0057         | `app.has_pending_staff_invitation`, `app.staff_has_account` (the /join check and the invitation email)                                                          | 2026-12-13              |
 | 0058         | The `hiring` role (`app.role_name` value)                                                                                                                       | 2026-12-13              |
-| 0059         | `workspace_branding` (a site's CRM accent colour and logo)                                                                                                      | **Not applied**         |
-| 0060         | Branding runtime privileges, FORCE RLS and `app.list_staff_workspace_branding()`                                                                                | **Not applied**         |
-| 0061         | `job_applications_stage_check` allows `interview` and `no_show`                                                                                                 | **Not applied**         |
-| 0062, 0063   | Explicit central admin grants, authorization audits and restricted database routines                                                                            | **Not applied**         |
-| 0064, 0065   | Shared central report settings history and restricted defaults function                                                                                         | **Not applied**         |
-| 0066         | The CanadaWide mirror also copies the Rogers/Fido answer; needs Get Canada Sim migration 0047 first                                                             | **Not applied**         |
-| 0067         | SINs leave the old admin's table: the mirror skips them, and the backend seals then removes the plain ones                                                      | **Not applied**         |
-| 0068, 0069   | `staff_sign_ins` (each staff sign-in, once per Auth session), its record and read functions, and a backfill of the sign-ins Supabase Auth still knows           | **Not applied**         |
-| 0070, 0071   | `staff_photos` (one photo per staff member), its save and list functions, and `staff_profile()`, which the admin asks before it opens                           | **Not applied**         |
-| 0072, 0073   | `automation_connections` (the apps automations send leads to, keys sealed), its runtime privileges and FORCE RLS; the `send_data` step kind                     | **Not applied**         |
-| 0074         | `manager` added to `role_name`; before the backend that uses it                                                                                                 | **Not applied**         |
-| 0075         | members and invitations with the retired `hiring` role get `leads` (Agent); after that backend is live                                                          | **Not applied**         |
-| 0076, 0077   | `app_subscriptions` and `app_keys` (connected apps), their runtime privileges, FORCE RLS and `resolve_app_key`; before or after the backend that uses them      | **Not applied**         |
-| 0078         | Backlog and In review task statuses; apply before the UI and backend release                                                                                    | **Not applied**         |
-| 0079         | `plans.currency` may be CAD or USD; apply before the backend that uses it                                                                                       | **Not applied**         |
+| 0059         | `workspace_branding` (a site's CRM accent colour and logo)                                                                                                      | Applied 2026-12-28      |
+| 0060         | Branding runtime privileges, FORCE RLS and `app.list_staff_workspace_branding()`                                                                                | Applied 2026-12-28      |
+| 0061         | `job_applications_stage_check` allows `interview` and `no_show`                                                                                                 | Applied 2026-12-28      |
+| 0062, 0063   | Explicit central admin grants, authorization audits and restricted database routines                                                                            | Applied 2026-12-28      |
+| 0064, 0065   | Shared central report settings history and restricted defaults function                                                                                         | Applied 2026-12-28      |
+| 0066         | The CanadaWide mirror also copies the Rogers/Fido answer; needs Get Canada Sim migration 0047 first                                                             | Applied 2026-12-28      |
+| 0067         | SINs leave the old admin's table: the mirror skips them, and the backend seals then removes the plain ones                                                      | Applied 2026-12-28      |
+| 0068, 0069   | `staff_sign_ins` (each staff sign-in, once per Auth session), its record and read functions, and a backfill of the sign-ins Supabase Auth still knows           | Applied 2026-12-28      |
+| 0070, 0071   | `staff_photos` (one photo per staff member), its save and list functions, and `staff_profile()`, which the admin asks before it opens                           | Applied 2026-12-28      |
+| 0072, 0073   | `automation_connections` (the apps automations send leads to, keys sealed), its runtime privileges and FORCE RLS; the `send_data` step kind                     | Applied 2026-12-28      |
+| 0074         | `manager` added to `role_name`; before the backend that uses it                                                                                                 | Applied 2026-12-28      |
+| 0075         | members and invitations with the retired `hiring` role get `leads` (Agent); after that backend is live                                                          | Applied 2026-12-28      |
+| 0076, 0077   | `app_subscriptions` and `app_keys` (connected apps), their runtime privileges, FORCE RLS and `resolve_app_key`; before or after the backend that uses them      | Applied 2026-12-28      |
+| 0078         | Backlog and In review task statuses; apply before the UI and backend release                                                                                    | Applied 2026-12-28      |
+| 0079         | `plans.currency` may be CAD or USD; apply before the backend that uses it                                                                                       | Applied 2026-12-28      |
 
 "By 2026-11-19" means the migration was found applied when the whole
 database was checked that day. What each migration contains is its SQL file
@@ -209,7 +209,7 @@ its file's SHA-256. 0038 was applied afterwards, with its tracker row (39
 rows), then 0039 (40 rows), then 0040 on 2026-11-20 (41 rows). 0041 is prepared, not
 applied (below).
 
-### 0059 and 0060, not applied yet
+### 0059 and 0060
 
 Settings → Branding (a site's accent colour and logo in the CRM). They
 depend only on 0058, so they can go in before or after the deploy, in order
@@ -480,7 +480,7 @@ CI value on that database, which is why the name must end in `_test`.
 
 ## 0074 and 0075 three staff roles
 
-Not applied here yet. 0074 only adds the enum value `manager`; the running backend ignores it. Apply it, on its own, before deploying the backend that offers Manager: until then inviting a manager fails.
+Applied 2026-12-28. 0074 only adds the enum value `manager`; the running backend ignores it. Apply it, on its own, before deploying the backend that offers Manager: until then inviting a manager fails.
 
 0075 gives every member and invitation with the `hiring` role the `leads` role (shown as Agent) and takes `hiring` away. Apply it after that backend is live: the older one does not let `leads` open Hiring. Safe to run twice. Check that no one holds a retired role:
 

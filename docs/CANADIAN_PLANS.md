@@ -210,8 +210,8 @@ and its `live` release branch, Railway's admin preview, and the scripts and
 tests of CanadaWide's move out of its old admin. This admin stays on Vercel and
 `main` is still the release.
 
-GT Sales' migrations `0057` to `0077` are **`0059` to `0079` here**. None is
-applied yet (item 7).
+GT Sales' migrations `0057` to `0077` are **`0059` to `0079` here**, applied
+on 2026-12-28 (item 7).
 
 ## The deployment (set up 2026-11-12)
 
@@ -281,13 +281,11 @@ storefront's pre-arrival form sends.
    (Settings → Email).
 6. **The intake check** (`INTAKE_CHECK_WORKSPACE_ID`) and the AI assistant are
    off.
-7. **Migrations `0059` to `0079` (the 2026-12-26 update) are not applied yet.**
-   Apply `0059` to `0074` and `0076` to `0079` before this update is merged:
-   the new backend saves hiring stages, task stages, the Manager role and US
-   dollar plans that the older constraints refuse. Apply `0075` (members with
-   the retired Hiring role become Agents) once that backend is live, because
-   the older one does not let an Agent open Hiring. Each file goes in with its
-   tracker row, in one transaction. `0066` and `0067` serve CanadaWide's old
+7. **Migrations `0059` to `0079` (the 2026-12-26 update) were applied on
+   2026-12-28** in the SQL editor, `0075` after the deploy, each with its
+   tracker row (79 rows). `0059` to `0074` and `0076` to `0079` went in before
+   the merge, because the new backend saves hiring stages, task stages, the
+   Manager role and US dollar plans that the older constraints refuse. `0066` and `0067` serve CanadaWide's old
    admin and change nothing here.
    **Migrations `0044` to `0058` (the 2026-12-13 update) were applied on
    2026-12-13**, `0049` after the deploy, each with its tracker row (58 rows).
