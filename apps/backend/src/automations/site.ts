@@ -1,6 +1,7 @@
-import { and, eq, like } from 'drizzle-orm';
-import { emailTemplates, memberships, type TenantTransaction } from '@canadian-plans/db';
+import { and, eq, sql } from 'drizzle-orm';
+import { emailTemplates, memberships, uuidSql, type TenantTransaction } from '@canadian-plans/db';
 import {
+  buildPropertyCatalog,
   CUSTOMER_EMAIL_TEMPLATES,
   isSiteTemplateKey,
   type FlowSite,
@@ -9,14 +10,15 @@ import {
 } from '@canadian-plans/contracts';
 
 import { templatePropertyKeys } from '../email/markup.js';
-import { loadPropertyCatalog } from '../properties/catalog.js';
+import { loadPropertyRows } from '../properties/catalog.js';
 import { loadPlanOptions } from '../plans/options.js';
+import { connectionChoices } from './connection-store.js';
 
 /**
  * What a site has now, for `checkFlowAgainstSite` (spec §3): every template
  * it can send (the nine built-ins, never archived and with no `{prop:…}`, and
  * its own `tpl_` ones with whether they are archived and the properties they
- * show), the actor ids of its active staff, every plan (inactive ones
+ * show), the actor ids of its active staff, the apps it may send leads to, every plan (inactive ones
  * included) with its type, and its property catalogue. Read in the caller's
  * tenant transaction; writes nothing.
  */
@@ -28,15 +30,32 @@ export async function loadFlowSite(
   const templates = new Map<string, FlowSiteTemplate>(
     CUSTOMER_EMAIL_TEMPLATES.map((key) => [key, { archived: false, propertyKeys: [] }]),
   );
-  const siteMade = await tx
-    .select({
-      key: emailTemplates.key,
-      subject: emailTemplates.subject,
-      body: emailTemplates.body,
-      archivedAt: emailTemplates.archivedAt,
-    })
-    .from(emailTemplates)
-    .where(and(eq(emailTemplates.workspaceId, workspaceId), like(emailTemplates.key, 'tpl\\_%')));
+  // No bind parameters, so the five go out together in about one round trip (`uuidSql`).
+  const site = uuidSql(workspaceId);
+  const [siteMade, members, plans, propertyRows, connections] = await Promise.all([
+    tx
+      .select({
+        key: emailTemplates.key,
+        subject: emailTemplates.subject,
+        body: emailTemplates.body,
+        archivedAt: emailTemplates.archivedAt,
+      })
+      .from(emailTemplates)
+      .where(and(eq(emailTemplates.workspaceId, site), sql`${emailTemplates.key} like 'tpl\\_%'`)),
+    tx
+      .select({ userId: memberships.userId })
+      .from(memberships)
+      .where(
+        and(
+          eq(memberships.workspaceId, site),
+          sql`${memberships.membershipType} = 'staff'`,
+          sql`${memberships.status} = 'active'`,
+        ),
+      ),
+    loadPlanOptions(tx),
+    catalog ? undefined : loadPropertyRows(tx, 'lead'),
+    connectionChoices(tx, workspaceId),
+  ]);
   for (const row of siteMade) {
     if (!isSiteTemplateKey(row.key)) continue;
     templates.set(row.key, {
@@ -45,23 +64,13 @@ export async function loadFlowSite(
     });
   }
 
-  const members = await tx
-    .select({ userId: memberships.userId })
-    .from(memberships)
-    .where(
-      and(
-        eq(memberships.workspaceId, workspaceId),
-        eq(memberships.membershipType, 'staff'),
-        eq(memberships.status, 'active'),
-      ),
-    );
   const memberIds = new Set(members.flatMap((row) => (row.userId === null ? [] : [row.userId])));
 
-  const plans = await loadPlanOptions(tx);
   return {
     templates,
     memberIds,
+    connectionIds: new Set(connections.map((connection) => connection.id)),
     plans: new Map(plans.map((plan) => [plan.id, { leadType: plan.leadType }])),
-    catalog: catalog ?? (await loadPropertyCatalog(tx, 'lead', { plans })),
+    catalog: catalog ?? buildPropertyCatalog(propertyRows ?? [], 'lead', { plans }),
   };
 }

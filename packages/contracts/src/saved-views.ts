@@ -5,6 +5,7 @@ import { isLeadStage } from './lead-types';
 import { propertyKeySchema, type PropertyCatalog } from './properties';
 import { leadTypeSchema } from './leads';
 import {
+  isLeadOwnFilterKey,
   leadAssigneeFilterSchema,
   leadPropertyFilterListSchema,
   leadSortSchema,
@@ -21,6 +22,7 @@ import {
 
 /** The optional table columns, in display order; the admin labels them (`view-preferences.ts`). */
 export const LEAD_TABLE_COLUMNS = [
+  'created',
   'type',
   'stage',
   'assignee',
@@ -29,7 +31,6 @@ export const LEAD_TABLE_COLUMNS = [
   'plan',
   'documents',
   'source',
-  'created',
   'activity',
 ] as const;
 export type LeadTableColumn = (typeof LEAD_TABLE_COLUMNS)[number];
@@ -168,7 +169,7 @@ export function cleanSavedViewState(
     ...rest,
     ...(keepStage ? { stage } : {}),
     ...(keepSort ? { sort } : {}),
-    where: state.where.filter((filter) => usable.has(filter.key)),
+    where: state.where.filter((filter) => isLeadOwnFilterKey(filter.key) || usable.has(filter.key)),
     columns: state.columns.filter((key) => usable.has(key)),
   };
 }

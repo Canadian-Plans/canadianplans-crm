@@ -90,7 +90,7 @@ describe('customer email templates', () => {
 });
 
 describe('fill-ins', () => {
-  it('are the eleven, each naming the templates that may use it', () => {
+  it('are all listed, each naming the templates that may use it', () => {
     expect(emailFillIns.map((fillIn) => fillIn.key)).toEqual([...EMAIL_FILL_IN_KEYS]);
     for (const fillIn of emailFillIns) expect(fillIn.hint.length).toBeGreaterThan(0);
   });
@@ -104,6 +104,8 @@ describe('fill-ins', () => {
     expect(fillInsForTemplate('dispatched')).toEqual([
       'first name',
       'last name',
+      'full name',
+      'address',
       'site name',
       'plan',
       'price',
@@ -532,12 +534,21 @@ describe('the staff notification job', () => {
     note: 'Call them',
   };
 
-  it('carries ids, names and the lead path, never an address', () => {
+  it('names a member by id or an address, never both', () => {
     expect(STAFF_NOTIFICATION_JOB_TYPE).toBe('staff_notification_email');
     expect(staffNotificationJobPayloadSchema.parse(payload)).toEqual(payload);
     expect(
       staffNotificationJobPayloadSchema.safeParse({ ...payload, toAddress: 'a@b.co' }).success,
     ).toBe(false);
+    const { actorId: _member, ...toNobody } = payload;
+    expect(staffNotificationJobPayloadSchema.safeParse(toNobody).success).toBe(false);
+    expect(
+      staffNotificationJobPayloadSchema.safeParse({
+        ...toNobody,
+        toAddress: 'a@b.co',
+        includeDetails: true,
+      }).success,
+    ).toBe(true);
   });
 
   it('refuses a lead path with ..', () => {

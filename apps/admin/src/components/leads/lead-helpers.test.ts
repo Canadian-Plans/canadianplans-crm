@@ -12,6 +12,7 @@ import {
   dueSentence,
   dueTone,
   followUpLabel,
+  recentOrDate,
   relativeTime,
   todayDay,
 } from '../../lib/dates';
@@ -74,11 +75,36 @@ describe('inbox query', () => {
 
   it('drops values the backend would refuse and keeps the board to one type', () => {
     const query = parseInboxQuery(
-      new URLSearchParams('type=Not+A+Type&layout=board&assignee=someone&page=-2&stage=won'),
+      new URLSearchParams('type=Not+A+Type&layout=board&assignee=someone&page=-2&stage=No!'),
     );
     expect(query).toMatchObject({ type: undefined, layout: 'table', assignee: undefined, page: 1 });
     expect(query.stage).toBeUndefined();
     expect(parseInboxQuery(new URLSearchParams('archived=1&type=internet')).type).toBeUndefined();
+  });
+
+  it('keeps source and received-day filters in the address, on every type, and drops malformed ones', () => {
+    const where = [
+      { key: 'source', op: 'in' as const, value: ['utm:fb/paid'] },
+      { key: 'createdAt', op: 'gte' as const, value: '2026-12-23T00:00:00+06:00' },
+    ];
+    const params = new URLSearchParams({ where: JSON.stringify(where) });
+    const query = parseInboxQuery(params);
+    expect(query.where).toEqual(where);
+    expect(parseInboxQuery(new URLSearchParams(inboxSearch(query).slice(1))).where).toEqual(where);
+    const bad = [
+      { key: 'source', op: 'eq', value: 'direct' },
+      { key: 'createdAt', op: 'gte', value: '2026-12-23' },
+    ];
+    expect(
+      parseInboxQuery(new URLSearchParams({ where: JSON.stringify(bad) })).where,
+    ).toBeUndefined();
+  });
+
+  it('keeps a stage across every type, but not in the archive', () => {
+    const query = parseInboxQuery(new URLSearchParams('stage=won'));
+    expect(query.stage).toBe('won');
+    expect(inboxSearch(query)).toBe('?stage=won');
+    expect(parseInboxQuery(new URLSearchParams('archived=1&stage=won')).stage).toBeUndefined();
   });
 
   it('reads the archive from archived=1 and from the legacy trash=1, and writes archived=1', () => {
@@ -111,6 +137,15 @@ describe('dates', () => {
     expect(relativeTime(new Date(at - 2 * 86_400_000).toISOString(), at)).toBe('2d ago');
   });
 
+  it('dates a table row from the third day on, always with the year', () => {
+    const at = now.getTime();
+    const ago = (days: number) => recentOrDate(new Date(at - days * 86_400_000).toISOString(), at);
+    expect(ago(0.125)).toBe('3h ago');
+    expect(ago(1)).toBe('1d ago');
+    expect(ago(2.9)).toBe('2d ago');
+    expect(ago(3)).toMatch(/Oct.*23.*2026/);
+  });
+
   it('says a follow-up’s state as Get Canada Sim’s admin does', () => {
     expect(followUpLabel('2026-10-26T12:00:00.000Z', now)).toBe('Due today');
     expect(followUpLabel('2026-10-25T12:00:00.000Z', now)).toBe('Overdue by 1 day');
@@ -133,7 +168,7 @@ describe('dates', () => {
 describe('people', () => {
   it('names a member by the name they chose, or their role', () => {
     expect(memberName(self)).toBe('Takib');
-    expect(memberName(colleague)).toBe('Unnamed leads');
+    expect(memberName(colleague)).toBe('Unnamed agent');
     expect(actorName(SELF, members)).toBe('You');
     expect(actorName(LEGACY_IMPORT_ACTOR_ID, members)).toBe('Old admin');
     expect(actorName('20000000-0000-4000-8000-0000000000ff', members)).toBe('Former teammate');

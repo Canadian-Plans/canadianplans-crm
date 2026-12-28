@@ -38,10 +38,13 @@ export default defineConfig({
   ...basePlaywrightConfig,
   testDir: './e2e',
   testMatch: [
+    'central-admin.spec.ts',
+    'staff-profile.spec.ts',
     'leads.spec.ts',
     'ai-assistant.spec.ts',
     'ai-chat.spec.ts',
     'automation-builder.spec.ts',
+    'connected-apps.spec.ts',
     // Last on purpose (zz-): its leads must not change the counts the others assert.
     'zz-ai-wide-cards.spec.ts',
   ],

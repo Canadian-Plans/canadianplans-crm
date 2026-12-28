@@ -416,6 +416,7 @@ describe('staff lead work routes', () => {
     expect(body.access).toEqual({
       contacts: true,
       manage: true,
+      archive: true,
       revealSensitive: true,
       export: true,
       revenue: true,
@@ -657,7 +658,7 @@ describe('staff lead work routes', () => {
     expect(work.board).not.toHaveBeenCalled();
   });
 
-  it('loads the site catalogue once per request for the list, board, detail and edit', async () => {
+  it('loads the site catalogue once per request for the list, board and edit; the lead page reads it with the lead', async () => {
     const catalog = buildPropertyCatalog([propertyRow({ key: 'custom_ref' })]);
     properties.current = catalog;
     expect((await call(leadsUrl())).status).toBe(200);
@@ -668,16 +669,16 @@ describe('staff lead work routes', () => {
       body: { stage: 'contacted' },
     });
     expect(edit.status).toBe(200);
-    expect(properties.catalog).toHaveBeenCalledTimes(4);
+    expect(properties.catalog).toHaveBeenCalledTimes(3);
     expect(leadStore.listCalls[0]?.catalog).toBe(catalog);
     expect(work.board.mock.calls[0]?.[0].catalog).toBe(catalog);
-    expect(work.getLead.mock.calls[0]?.[0].catalog).toBe(catalog);
+    expect(work.getLead.mock.calls[0]?.[0].catalog).toBeUndefined();
     expect(work.updateLead.mock.calls[0]?.[0].catalog).toBe(catalog);
 
     // A caller who may not read the site never costs a catalogue read.
     store.access = { ...store.access, status: 'revoked' };
     expect((await call(`${leadsUrl()}?columns=city`)).status).toBe(403);
-    expect(properties.catalog).toHaveBeenCalledTimes(4);
+    expect(properties.catalog).toHaveBeenCalledTimes(3);
   });
 
   it('enforces contact access on where, property sort and columns while allowing built-in sort and stripping properties', async () => {
@@ -723,6 +724,16 @@ describe('staff lead work routes', () => {
     expect(summaryBody.types).toEqual([{ leadType: 'internet', total: 1 }]);
     // `trash` is the deprecated twin of `archived`.
     expect(summaryBody).toMatchObject({ archived: 2, trash: 2 });
+
+    // The properties in use are read only when the caller asks for them.
+    expect(work.summary).toHaveBeenLastCalledWith(
+      expect.objectContaining({ usedProperties: false }),
+    );
+    expect((await call(`${leadsUrl()}/summary?usedProperties=1`)).status).toBe(200);
+    expect(work.summary).toHaveBeenLastCalledWith(
+      expect.objectContaining({ usedProperties: true }),
+    );
+    expect((await call(`${leadsUrl()}/summary?usedProperties=yes`)).status).toBe(400);
 
     const board = await call(`${leadsUrl()}/board?type=internet&perStage=10`);
     expect(board.status).toBe(200);
@@ -785,6 +796,7 @@ describe('staff lead work routes', () => {
     expect(body.access).toEqual({
       contacts: false,
       manage: false,
+      archive: false,
       revealSensitive: false,
       emailCustomer: false,
       emailReplies: false,
@@ -898,9 +910,13 @@ describe('staff lead work routes', () => {
     expect(body.related).toEqual([relatedLead]);
     expect(body.identities).toEqual([identity]);
     expect(body.documents).toEqual([leadDocument]);
-    expect(body.access.revealSensitive).toBe(false);
-    // Opening an original is its own permission, not part of working leads.
-    expect(body.access.downloadDocuments).toBe(false);
+    expect(body.access).toMatchObject({
+      revealSensitive: true,
+      downloadDocuments: true,
+      reviewDocuments: true,
+      archive: false,
+      export: false,
+    });
 
     const missing = await call(`${leadsUrl()}/90000000-0000-4000-8000-0000000000ff`);
     expect(missing.status).toBe(404);
@@ -910,14 +926,19 @@ describe('staff lead work routes', () => {
   it('reports the stage moves and whether the caller may review or override documents', async () => {
     const detail = async () =>
       getWorkspaceLeadResponseSchema.parse(await (await call(`${leadsUrl()}/${LEAD}`)).json());
-    for (const roles of [['owner'], ['orders']] as const) {
+    for (const roles of [['owner'], ['manager']] as const) {
       store.access = { ...store.access, roles: [...roles] };
       expect((await detail()).access).toMatchObject({
         reviewDocuments: true,
         overrideDocuments: true,
       });
     }
-    for (const roles of [['leads'], ['viewer'], ['finance']] as const) {
+    store.access = { ...store.access, roles: ['leads'] };
+    expect((await detail()).access).toMatchObject({
+      reviewDocuments: true,
+      overrideDocuments: false,
+    });
+    for (const roles of [['viewer'], ['finance']] as const) {
       store.access = { ...store.access, roles: [...roles] };
       expect((await detail()).access).toMatchObject({
         reviewDocuments: false,
@@ -947,7 +968,7 @@ describe('staff lead work routes', () => {
     expect(response.status).toBe(409);
     expect(await errorCode(response)).toMatchObject({
       code: 'documents_override_not_allowed',
-      message: 'Only the site owner or an Orders member can override the documents check.',
+      message: 'Only the site owner or a manager can override the documents check.',
     });
     expect(work.updateLead).not.toHaveBeenCalled();
 
@@ -958,8 +979,8 @@ describe('staff lead work routes', () => {
     ).toBe(200);
   });
 
-  it('passes the override reason to the store for an Orders member and the owner', async () => {
-    for (const roles of [['leads', 'orders'], ['owner']] as const) {
+  it('passes the override reason to the store for a manager and the owner', async () => {
+    for (const roles of [['manager'], ['owner']] as const) {
       store.access = { ...store.access, roles: [...roles] };
       work.updateLead.mockClear();
       const response = await call(`${leadsUrl()}/${LEAD}`, {
@@ -1055,6 +1076,7 @@ describe('staff lead work routes', () => {
       [{ status: 'not_found' }, 404, 'lead_not_found'],
       [{ status: 'trashed' }, 409, 'lead_trashed'],
       [{ status: 'invalid_stage' }, 400, 'validation_error'],
+      [{ status: 'lead_stage_locked' }, 409, 'lead_stage_locked'],
       [{ status: 'assignee_not_found' }, 422, 'assignee_not_found'],
     ] as const;
     for (const [outcome, status, code] of cases) {
@@ -1371,6 +1393,17 @@ describe('staff lead work routes', () => {
       true,
       false,
     ]);
+  });
+
+  it('archives and restores for a manager, and refuses an agent before the store', async () => {
+    store.access = { ...store.access, roles: ['manager'] };
+    expect((await call(`${leadsUrl()}/${LEAD}/archive`, { method: 'POST' })).status).toBe(200);
+    work.setArchived.mockClear();
+    store.access = { ...store.access, roles: ['leads'] };
+    for (const step of ['archive', 'trash', 'restore']) {
+      expect((await call(`${leadsUrl()}/${LEAD}/${step}`, { method: 'POST' })).status).toBe(403);
+    }
+    expect(work.setArchived).not.toHaveBeenCalled();
   });
 
   it("lists the caller's active tasks by default, and only for roles that see contacts", async () => {

@@ -1,11 +1,19 @@
 import { z } from 'zod';
 
-import { membershipStatuses, staffPermissionNames, staffRoleNames } from '@canadian-plans/types';
+import {
+  assignableStaffRoleNames,
+  membershipStatuses,
+  staffPermissionNames,
+  staffRoleNames,
+} from '@canadian-plans/types';
 
 import { domainErrorCodeSchema, errorDetailsSchema, requestIdSchema } from './common';
+import { siteBrandingSchema } from './site-branding';
 import { websiteAuthErrorCodeSchema } from './website-auth';
 
 export const staffRoleNameSchema = z.enum(staffRoleNames);
+/** The roles someone may be given now; the retired ones are only read. */
+export const assignableStaffRoleNameSchema = z.enum(assignableStaffRoleNames);
 export const staffPermissionNameSchema = z.enum(staffPermissionNames);
 export const membershipStatusSchema = z.enum(membershipStatuses);
 
@@ -13,6 +21,7 @@ export const staffAuthErrorCodeSchema = z.enum([
   'invalid_request',
   'missing_session',
   'invalid_session',
+  'mfa_required',
   'workspace_not_found',
   'membership_missing',
   'membership_pending',
@@ -76,12 +85,31 @@ export const staffWorkspaceSchema = z.object({
   name: z.string().min(1).max(160),
   membershipId: z.uuid(),
   roles: z.array(staffRoleNameSchema),
+  /** Settings → Branding; null or absent (an older backend) until an owner saves it. */
+  branding: siteBrandingSchema.nullable().optional(),
 });
 
 export type StaffWorkspace = z.infer<typeof staffWorkspaceSchema>;
 
+// Central access is an independent grant. It carries no site permissions.
+export const centralAdminSessionResponseSchema = z.strictObject({
+  capabilities: z.strictObject({ centralAccess: z.literal(true) }),
+  requestId: z.uuid(),
+});
+
+export type CentralAdminSessionResponse = z.infer<typeof centralAdminSessionResponseSchema>;
+
+/** What the caller has told colleagues about themselves; the admin asks for what is missing. */
+export const staffProfileSchema = z.object({
+  displayName: z.string().nullable(),
+  hasPhoto: z.boolean(),
+});
+export type StaffProfile = z.infer<typeof staffProfileSchema>;
+
 export const staffWorkspacesResponseSchema = z.object({
   workspaces: z.array(staffWorkspaceSchema),
+  /** Absent while the database keeps no photos yet, or the profile could not be read. */
+  profile: staffProfileSchema.optional(),
   requestId: z.uuid(),
 });
 
@@ -97,7 +125,7 @@ export type StaffWorkspaceAccessResponse = z.infer<typeof staffWorkspaceAccessRe
 
 export const inviteStaffRequestSchema = z.object({
   email: z.email().max(254),
-  roles: z.array(staffRoleNameSchema).min(1).max(staffRoleNames.length),
+  roles: z.array(assignableStaffRoleNameSchema).min(1).max(assignableStaffRoleNames.length),
 });
 
 export type InviteStaffRequest = z.infer<typeof inviteStaffRequestSchema>;
@@ -159,9 +187,9 @@ export type RevokeStaffResponse = z.infer<typeof revokeStaffResponseSchema>;
 export const setMemberRolesRequestSchema = z
   .object({
     roles: z
-      .array(staffRoleNameSchema)
+      .array(assignableStaffRoleNameSchema)
       .min(1)
-      .max(staffRoleNames.length)
+      .max(assignableStaffRoleNames.length)
       .refine((roles) => new Set(roles).size === roles.length, 'roles must not repeat'),
   })
   .strict();
@@ -173,3 +201,57 @@ export const setMemberRolesResponseSchema = z.object({
   requestId: z.uuid(),
 });
 export type SetMemberRolesResponse = z.infer<typeof setMemberRolesResponseSchema>;
+
+const staffTarget = z.strictObject({ workspaceId: z.uuid(), email: z.email().max(254) });
+const uniqueRoles = inviteStaffRequestSchema.shape.roles.refine(
+  (items) => new Set(items).size === items.length,
+);
+export const centralStaffRequestSchema = z.discriminatedUnion('operation', [
+  staffTarget.extend({ operation: z.literal('lookup') }),
+  staffTarget.extend({ operation: z.literal('invite'), roles: uniqueRoles }),
+  staffTarget.extend({
+    operation: z.literal('update'),
+    membershipId: z.uuid(),
+    roles: uniqueRoles,
+  }),
+  staffTarget.extend({ operation: z.literal('revoke'), membershipId: z.uuid() }),
+]);
+export const centralStaffResponseSchema = z.strictObject({
+  requestId: z.uuid(),
+  membership: z
+    .strictObject({
+      membershipId: z.uuid(),
+      status: z.enum(['active', 'pending']),
+      roles: z.array(staffRoleNameSchema),
+      isSelf: z.boolean(),
+    })
+    .nullable(),
+});
+/** One invitation to any number of sites, with the same role on each and one email. */
+export const centralInviteRequestSchema = z.strictObject({
+  email: z.email().max(254),
+  roles: uniqueRoles,
+  workspaceIds: z
+    .array(z.uuid())
+    .min(1)
+    .max(32)
+    .refine((ids) => new Set(ids).size === ids.length),
+});
+export const centralInviteResponseSchema = z.strictObject({
+  requestId: z.uuid(),
+  sites: z.array(
+    z.strictObject({
+      workspaceId: z.uuid(),
+      /**
+       * `resent`: the same live invitation was waiting already, and is in the
+       * email again. `conflict`: they have access, or an invitation with
+       * another role. `forbidden`: the caller is not an owner there.
+       */
+      outcome: z.enum(['invited', 'resent', 'conflict', 'forbidden']),
+    }),
+  ),
+});
+export type CentralInviteRequest = z.infer<typeof centralInviteRequestSchema>;
+export type CentralInviteResponse = z.infer<typeof centralInviteResponseSchema>;
+export type CentralStaffRequest = z.infer<typeof centralStaffRequestSchema>;
+export type CentralStaffResponse = z.infer<typeof centralStaffResponseSchema>;

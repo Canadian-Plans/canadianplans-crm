@@ -31,6 +31,14 @@ export interface RestoreTarget {
   applyDatabase(artifacts: DatabaseDumpArtifacts): Promise<void>;
   /** Keys are archive names, `objects/<ws>/<key>`; stored at `workspaces/<ws>/<key>`. */
   applyObjects(objects: ReadonlyMap<string, Uint8Array>): Promise<void>;
+  /**
+   * The swept Storage objects (GCS-138), each back at its own bucket and key.
+   * Every bucket must already exist on the target (restore.md). Optional so
+   * a target that predates the sweep fails a run that holds them, loudly.
+   */
+  applyBucketObjects?(
+    objects: readonly { bucket: string; key: string; bytes: Uint8Array }[],
+  ): Promise<void>;
   /** The row count of each `schema.table`; a table the target lacks counts as -1. */
   countRows(tables: readonly string[]): Promise<Record<string, number>>;
 }
@@ -78,6 +86,7 @@ export interface RestoreReport {
 }
 
 const OBJECT_PREFIX = 'objects/';
+const BUCKET_PREFIX = 'buckets/';
 
 class StageFailedError extends Error {
   constructor(
@@ -170,14 +179,27 @@ export async function runRestore(deps: RestoreDependencies): Promise<RestoreRepo
     const decrypted = await inStage('artifact_fetch_and_decrypt', async () => {
       const plaintexts = new Map<string, Uint8Array>();
       const undecryptable = new Set<string>();
+      // A payload in the shared file store (`stored`) is read from there,
+      // once however many artifacts name it.
+      const blobs = new Map<string, Uint8Array | 'undecryptable' | 'missing'>();
       for (const artifact of manifest.artifacts) {
-        const ciphertext = await deps.reader.getObject(`${prefix}${artifact.name}.enc`);
-        if (!ciphertext) continue;
-        try {
-          plaintexts.set(artifact.name, await deps.decryptor.decrypt(ciphertext));
-        } catch {
-          undecryptable.add(artifact.name);
+        const key = artifact.stored ? `${artifact.stored}.enc` : `${prefix}${artifact.name}.enc`;
+        let plaintext = artifact.stored ? blobs.get(key) : undefined;
+        if (plaintext === undefined) {
+          const ciphertext = await deps.reader.getObject(key);
+          if (!ciphertext) plaintext = 'missing';
+          else {
+            try {
+              plaintext = await deps.decryptor.decrypt(ciphertext);
+            } catch {
+              plaintext = 'undecryptable';
+            }
+          }
+          if (artifact.stored) blobs.set(key, plaintext);
         }
+        if (plaintext === 'missing') continue;
+        if (plaintext === 'undecryptable') undecryptable.add(artifact.name);
+        else plaintexts.set(artifact.name, plaintext);
       }
       const verification = verifyManifestArtifacts(manifest, plaintexts);
       if (verification.ok === false) {
@@ -207,6 +229,24 @@ export async function runRestore(deps: RestoreDependencies): Promise<RestoreRepo
         new Map([...decrypted].filter(([name]) => name.startsWith(OBJECT_PREFIX))),
       ),
     );
+
+    // 5b. Every other Storage object the run swept, back in its own bucket.
+    // A referenced document (`objects/…`) is already back from step 5.
+    const bucketObjects = (manifest.bucketObjects ?? []).filter((object) =>
+      object.artifact.startsWith(BUCKET_PREFIX),
+    );
+    if (bucketObjects.length > 0) {
+      await inStage('objects_apply', async () => {
+        if (!target.applyBucketObjects) throw new Error('restore_bucket_objects_unsupported');
+        await target.applyBucketObjects(
+          bucketObjects.map((object) => {
+            const bytes = decrypted.get(object.artifact);
+            if (!bytes) throw new Error('restore_bucket_object_artifact_missing');
+            return { bucket: object.bucket, key: object.key, bytes };
+          }),
+        );
+      });
+    }
 
     // 6. The restored row count of every dumped table, exactly.
     const counts = await inStage('row_count_check', () =>

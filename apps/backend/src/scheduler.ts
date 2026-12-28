@@ -10,6 +10,13 @@ import type { MachineScopeName } from '@canadian-plans/types';
 import { z } from 'zod';
 
 import {
+  BACKUP_FRESHNESS_INTERVAL_MS,
+  INITIAL_BACKUP_FRESHNESS_STATE,
+  backupFreshnessConfigFromEnv,
+  runBackupFreshnessCheck,
+  type BackupFreshnessState,
+} from './backup-freshness.js';
+import {
   AUTOMATION_TICK_INTERVAL_MS,
   initialAutomationAlertState,
   runAutomationTick,
@@ -28,7 +35,10 @@ import {
 } from './intake-check/alert-rule.js';
 import { runIntakeCheck, type IntakeCheckRunInput } from './intake-check/check.js';
 import { DatabaseIntakeCheckStore } from './intake-check/store.js';
+import { sensitiveFieldsKey } from './crypto/cipher.js';
+import { DatabaseLegacySinCleaner } from './leads/legacy-sins.js';
 import { DatabaseLeadStore } from './leads/store.js';
+import { queueReceiptConfirmations } from './leads/receipt-confirmation.js';
 import { DatabaseAbandonedLeadPruner } from './retention/abandoned-leads.js';
 import { DatabaseHiringStore } from './hiring/store.js';
 import { isHiringSchemaMissing } from './routes/hiring-website.js';
@@ -49,9 +59,9 @@ import { createDefaultJobsRouteDependencies } from './routes/jobs.js';
  *
  * Identity is resolved exactly as the HTTP routes resolve it: through the
  * server-only machine registry, selected by `JOB_RUNNER_SELECTOR`, verified
- * with `CRON_SECRET`, and required to hold `outbox:run`. The authorized
- * workspace set and actor id come from that verified entry — never from a
- * database tenant scan.
+ * with `CRON_SECRET`, and required to hold `outbox:run`. The actor id and
+ * workspace set come from that verified entry, plus any site the deployment
+ * adds in `SCHEDULER_EXTRA_WORKSPACE_IDS` — never from a database tenant scan.
  */
 
 export const OUTBOX_INTERVAL_MS = 60_000;
@@ -69,6 +79,7 @@ const DOCUMENT_CLEANUP_PREFIX = 'scheduler:document_cleanup';
 const DATA_RETENTION_PREFIX = 'scheduler:data_retention';
 const INTAKE_CHECK_PREFIX = 'scheduler:intake_check';
 const AUTOMATIONS_PREFIX = 'scheduler:automations';
+const BACKUP_FRESHNESS_PREFIX = 'scheduler:backup_freshness';
 const SCHEDULER_ROUTE = 'scheduler';
 const SCHEDULER_ERROR_PREFIXES: Record<SchedulerTaskName, string> = {
   outbox: OUTBOX_PREFIX,
@@ -76,10 +87,16 @@ const SCHEDULER_ERROR_PREFIXES: Record<SchedulerTaskName, string> = {
   data_retention: DATA_RETENTION_PREFIX,
   intake_check: INTAKE_CHECK_PREFIX,
   automations: AUTOMATIONS_PREFIX,
+  backup_freshness: BACKUP_FRESHNESS_PREFIX,
 };
 
 export type SchedulerTaskName =
-  'outbox' | 'document_cleanup' | 'data_retention' | 'intake_check' | 'automations';
+  | 'outbox'
+  | 'document_cleanup'
+  | 'data_retention'
+  | 'intake_check'
+  | 'automations'
+  | 'backup_freshness';
 
 export { AUTOMATION_TICK_INTERVAL_MS };
 
@@ -220,6 +237,11 @@ export interface BackendSchedulerDependencies {
   runIntakeCheck(input: IntakeCheckRunInput): Promise<unknown>;
   /** One pass over the due automation waits and timers of every authorised site. */
   runAutomationTick(input: SchedulerRunInput): Promise<unknown>;
+  /**
+   * The backup freshness check outside GitHub (GCS-138); absent when its
+   * Backblaze key is not configured.
+   */
+  runBackupFreshness?(): Promise<unknown>;
 }
 
 export interface BackendSchedulerConfig {
@@ -245,6 +267,34 @@ function resolveIdentity(
 }
 
 /**
+ * Sites the deployment adds to the scheduler entry's own, so adding one needs
+ * no edit of the registry, which holds secrets. A value that is not a uuid is
+ * left out and reported; it never stops the sites that are listed properly.
+ */
+function withExtraSites(
+  identity: SchedulerRunInput,
+  list: string | undefined,
+  onError: (input: SchedulerErrorInput) => void,
+): SchedulerRunInput {
+  const entries = (list ?? '')
+    .split(',')
+    .map((entry) => entry.trim().toLowerCase())
+    .filter((entry) => entry !== '');
+  if (entries.length === 0) return identity;
+  const valid = entries.filter((entry) => z.uuid().safeParse(entry).success);
+  if (valid.length < entries.length) {
+    onError({
+      name: 'outbox',
+      error: new SchedulerConfigurationError('scheduler_extra_workspace_invalid'),
+    });
+  }
+  return {
+    ...identity,
+    authorizedWorkspaceIds: [...new Set([...identity.authorizedWorkspaceIds, ...valid])],
+  };
+}
+
+/**
  * Builds the backend scheduler when `ENABLE_SCHEDULER=1`; otherwise returns
  * `undefined` (the default). Throws a {@link SchedulerConfigurationError} when
  * enabled but misconfigured, including a preview deployment — a preview must
@@ -260,11 +310,10 @@ export function createBackendScheduler(
     throw new SchedulerConfigurationError('scheduler_preview_refused');
   }
   const secret = env['CRON_SECRET'];
-  const outbox = resolveIdentity(
-    dependencies.registry,
-    env['JOB_RUNNER_SELECTOR'],
-    secret,
-    'outbox:run',
+  const outbox = withExtraSites(
+    resolveIdentity(dependencies.registry, env['JOB_RUNNER_SELECTOR'], secret, 'outbox:run'),
+    env['SCHEDULER_EXTRA_WORKSPACE_IDS'],
+    config.onError ?? logSchedulerError,
   );
   const tasks: SchedulerTask[] = [
     {
@@ -322,6 +371,16 @@ export function createBackendScheduler(
     }
   }
 
+  // The backup freshness check is optional too: it needs a read-only
+  // Backblaze key, and without one the other tasks run as before.
+  if (dependencies.runBackupFreshness) {
+    tasks.push({
+      name: 'backup_freshness',
+      intervalMs: BACKUP_FRESHNESS_INTERVAL_MS,
+      run: () => dependencies.runBackupFreshness!(),
+    });
+  }
+
   return createScheduler({
     tasks,
     startupDelayMs: config.startupDelayMs,
@@ -352,11 +411,28 @@ export function createDefaultSchedulerDependencies(): BackendSchedulerDependenci
   }
   const abandonedLeads = new DatabaseAbandonedLeadPruner(undefined, { objects });
   const hiring = new DatabaseHiringStore();
+  const sensitiveKey = sensitiveFieldsKey();
+  const legacySins = sensitiveKey ? new DatabaseLegacySinCleaner(sensitiveKey) : undefined;
   const operational = operationalRetentionEnabled() ? new DatabaseOperationalPruner() : undefined;
   let queueHealth = INITIAL_QUEUE_HEALTH_STATE;
   let documentCleanupAlert = { alerted: false };
   let intakeAlerts: IntakeAlertState = INITIAL_INTAKE_ALERT_STATE;
   const intakeCheck = { leads: new DatabaseLeadStore(), store: new DatabaseIntakeCheckStore() };
+  const receiptConfirmations = {
+    environment: customerEmailEnvironmentFromEnv(),
+    skippedLeads: new Set<string>(),
+  };
+  let backupFreshness: BackupFreshnessState = INITIAL_BACKUP_FRESHNESS_STATE;
+  let freshnessConfig: ReturnType<typeof backupFreshnessConfigFromEnv>;
+  try {
+    freshnessConfig = backupFreshnessConfigFromEnv(process.env);
+    if (!freshnessConfig) {
+      console.info(JSON.stringify({ event: 'backup_freshness_unconfigured' }));
+    }
+  } catch (error) {
+    freshnessConfig = undefined;
+    logSchedulerError({ name: 'backup_freshness', error });
+  }
   const automations = {
     environment: customerEmailEnvironmentFromEnv(),
     alerts,
@@ -364,21 +440,34 @@ export function createDefaultSchedulerDependencies(): BackendSchedulerDependenci
   };
   return {
     registry: jobs.registry,
-    runOutbox: (input) =>
-      runOutboxWithQueueMonitor(
+    runOutbox: async (input) => {
+      // GCS-135: queue receipt submissions' one confirmation first, so this
+      // pass already sends it. A failure here never holds the outbox back.
+      try {
+        await queueReceiptConfirmations(receiptConfirmations, input);
+      } catch (error) {
+        logRequestError({
+          requestId: 'scheduler:receipt_confirmation',
+          route: SCHEDULER_ROUTE,
+          code: 'receipt_confirmation_failed',
+          flag: isConnectionLevelError(error) ? 'retryable' : 'not_retryable',
+        });
+      }
+      return runOutboxWithQueueMonitor(
         jobs,
         alerts,
         input,
         (state) => (queueHealth = state),
         () => queueHealth,
-      ),
+      );
+    },
     runDocumentCleanup: async (input) => {
       const result = await runDocumentCleanup(documents, input, aiSweep, aiChats);
       documentCleanupAlert = await alertStuckDeletions(alerts, result, documentCleanupAlert);
       return result;
     },
     runDataRetention: (input) =>
-      runDataRetention({ abandonedLeads, operational, hiring }, input, new Date()),
+      runDataRetention({ abandonedLeads, operational, hiring, legacySins }, input, new Date()),
     runIntakeCheck: (input) =>
       runIntakeCheckWithAlert(
         () => runIntakeCheck(intakeCheck, input),
@@ -389,6 +478,19 @@ export function createDefaultSchedulerDependencies(): BackendSchedulerDependenci
         },
       ),
     runAutomationTick: (input) => runAutomationTick(automations, input),
+    ...(freshnessConfig
+      ? {
+          runBackupFreshness: () =>
+            runBackupFreshnessCheck(
+              freshnessConfig,
+              alerts,
+              () => backupFreshness,
+              (state) => {
+                backupFreshness = state;
+              },
+            ),
+        }
+      : {}),
   };
 }
 
@@ -398,10 +500,33 @@ export interface DataRetentionDependencies {
   operational?: Pick<DatabaseOperationalPruner, 'prune'>;
   /** Started job applications never submitted (erased after two days). */
   hiring?: Pick<DatabaseHiringStore, 'eraseAbandonedDrafts'>;
+  /** Seals and removes CanadaWide's plain-text SINs; absent without SENSITIVE_FIELDS_KEY. */
+  legacySins?: Pick<DatabaseLegacySinCleaner, 'clear'>;
 }
 
 /** At most this many batches of expired job-application drafts per site per run. */
 export const HIRING_RETENTION_MAX_BATCHES = 20;
+
+/** Counts are logged when there was anything to clear; a failure never holds the rest back. */
+async function clearLegacySins(
+  cleaner: Pick<DatabaseLegacySinCleaner, 'clear'>,
+  workspaceId: string,
+  input: SchedulerRunInput,
+): Promise<void> {
+  try {
+    const result = await cleaner.clear({ workspaceId, actorId: input.actorId });
+    if (result.removed > 0 || result.kept > 0) {
+      console.info(JSON.stringify({ event: 'legacy_sins_cleared', workspaceId, ...result }));
+    }
+  } catch (error) {
+    logRequestError({
+      requestId: 'scheduler:legacy_sins',
+      route: SCHEDULER_ROUTE,
+      code: 'legacy_sins_failed',
+      flag: isConnectionLevelError(error) ? 'retryable' : 'not_retryable',
+    });
+  }
+}
 
 /** One pass per authorized workspace; returns counts only, never row data. */
 export async function runDataRetention(
@@ -426,6 +551,7 @@ export async function runDataRetention(
   let failedDeletes = 0;
   const pruned: Record<string, number> = {};
   for (const workspaceId of new Set(input.authorizedWorkspaceIds)) {
+    if (dependencies.legacySins) await clearLegacySins(dependencies.legacySins, workspaceId, input);
     const leads = await dependencies.abandonedLeads.restrictAbandoned({
       workspaceId,
       actorId: input.actorId,

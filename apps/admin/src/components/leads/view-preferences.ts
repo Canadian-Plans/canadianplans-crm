@@ -5,10 +5,11 @@ import { useEffect, useRef, useState } from 'react';
 
 export const VIEW_PREF_EVENT = 'canadian-plans:view-pref';
 
-export type BoardCardField = 'contact' | 'countdown' | 'assignee' | 'timestamp';
+export type BoardCardField = 'contact' | 'plan' | 'countdown' | 'assignee' | 'timestamp';
 
 export const BOARD_CARD_FIELDS: readonly { key: BoardCardField; label: string }[] = [
   { key: 'contact', label: 'Phone / email' },
+  { key: 'plan', label: 'Plan' },
   { key: 'countdown', label: 'Countdown date' },
   { key: 'assignee', label: 'Assignee' },
   { key: 'timestamp', label: 'Next task / created' },
@@ -30,7 +31,7 @@ const TABLE_COLUMN_LABELS: Record<TableColumnKey, string> = {
   plan: 'Plan',
   documents: 'Documents',
   source: 'Source',
-  created: 'Created',
+  created: 'Submitted',
   activity: 'Last activity',
 };
 
@@ -38,8 +39,8 @@ export const TABLE_COLUMNS: readonly { key: TableColumnKey; label: string }[] =
   LEAD_TABLE_COLUMNS.map((key) => ({ key, label: TABLE_COLUMN_LABELS[key] }));
 
 /**
- * The table's row padding: comfortable (about 61px rows) or compact (about
- * 44px). A personal choice kept in this browser (`useStoredChoice`), like the
+ * The table's row padding: comfortable (about 49px rows) or compact (about
+ * 37px). A personal choice kept in this browser (`useStoredChoice`), like the
  * Tasks page's List or Board.
  */
 export const TABLE_DENSITIES = ['comfortable', 'compact'] as const;

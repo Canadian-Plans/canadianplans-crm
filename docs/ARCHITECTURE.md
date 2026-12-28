@@ -65,6 +65,14 @@ line gives the routes and the action needed.
   free-text search is never a query parameter (`?q=` is `400`): it travels in
   the body of the two `search` routes, so a customer's name, email or phone is
   in no URL.
+  With `usedProperties=1` the summary also names, per lead type, the properties
+  at least one active lead holds a value for; the inbox and the dashboard offer
+  only those, A to Z, since sites share lead types but not form fields. The
+  inbox's list also has Stage and Assignee, which set `stage` and `assignee`.
+  A list's `where` may also name the lead's own `source` (its exact labels,
+  which the same summary lists) and `createdAt` (a day's start with its
+  offset); the board, export and saved views take them too, a flow's
+  conditions and the dashboard do not (`isValidLeadListFilter`).
 - **One lead** (`GET`/`PATCH /leads/:leadId`;
   `POST …/{opened,notes,tasks,archive,restore,customer-emails}`;
   `workspace.read` to read, `lead.manage` to change). Without contact access a
@@ -90,20 +98,31 @@ line gives the routes and the action needed.
   works on plan properties instead of lead properties. Saves carry
   `expectedVersion`. A custom property in use cannot be deleted
   (`property_in_use`).
-- **Plans** (`/plans[/:planId]`; `order.manage` to change). Never deleted;
+- **Plans** (`/plans[/:planId]`; `plan.manage` to change). Never deleted;
   `active` off hides one. Names are unique per lead type, 200 plans per site.
 - **Email settings, templates** (`/email/settings`, `/email/templates[/:key]`,
   `…/{preview,test,archive,restore}`; `integration.manage`, reading included).
   Every template save is a new version (`expectedVersion`). A test goes only
   to the caller's own verified address.
+- **Site branding** (`PUT /branding`; `integration.manage`). A site's CRM
+  accent colour and logo (a PNG data URL of at most 100,000 characters, made
+  in the browser, so the admin's `img-src` needs no new source). Reading
+  needs no call: `GET /staff/workspaces` carries each site's `branding` from
+  `app.list_staff_workspace_branding()`, which returns only sites the actor
+  is an active staff member of. The admin sets `--brand` and
+  `--brand-foreground` (picked by contrast) on `<html>` and `crm-theme.css`
+  mixes every accent token from them. Before migrations 0059 and 0060 the
+  list carries no branding and a save answers `409 branding_not_ready`.
+  Customer emails keep their own colour and logo (Settings → Email).
 - **Automations** (`/automations[/:key]`,
   `…/{draft,activate,reset,archive,restore,test,runs,versions}`,
   `/automations/catalog`; `workspace.read` to read, `integration.manage` to
-  change; activating a flow that changes leads also needs `lead.manage`).
-  §6.8.
+  change; activating a flow that changes leads, or sends them to another app,
+  also needs `lead.manage`), and `/automation-connections[/:id[/archive|/test]]`
+  (`integration.manage`; keys go in, never out). §6.8.
 - **Documents** (`POST /files/:fileId/review`, `/files/:fileId/download-link`,
   `/leads/:leadId/identities/:id/reveal`; `order.manage`, `document.download`,
-  `sensitive.reveal` (owner)). Downloads are short-lived signed URLs, audited.
+  `sensitive.reveal`). Downloads are short-lived signed URLs, audited.
   A SIN reveal is audited before the number is returned.
 - **Export** (`POST /leads/export`; `lead.export`). An `.xlsx` of the ticked
   leads or of everything the list's filters match, at most 5,000 leads, 10
@@ -116,7 +135,10 @@ line gives the routes and the action needed.
   analytics is read from Umami, cached 60 s.
 - **Team, keys, jobs** (`/invitations`, `/memberships/:id`,
   `/service-credentials[/:id]`, `/jobs`, `/jobs/:id/{retry,resolve}`;
-  `staff.invite`, `staff.remove`, `integration.manage`). A site key is shown
+  `staff.invite`, `staff.remove`, `integration.manage`). A manager may invite,
+  invite again and remove agents only (`mayGiveRoles`, and `managerMayRemove`
+  inside the removal's transaction); changing roles is `staff.roles.manage`,
+  owner only. A site key is shown
   once and stored hashed, with its scopes and lead types; `PATCH
 /service-credentials/:id` changes an active key's lead types (audit event
   `service_credential.lead_types_updated`). Removing
@@ -126,8 +148,8 @@ line gives the routes and the action needed.
   `workspace.read` plus `lead.manage`, `order.manage` or `financial.read`;
   each card its own staff actions). design/ai-assistant.md, ai-actions.md,
   ai-chat.md.
-- **Hiring, owner** (`/hiring/jobs`, `/hiring/applications`;
-  `hiring.manage`, owner only). Job posts and the careers page's
+- **Hiring, staff** (`/hiring/jobs`, `/hiring/applications`;
+  `hiring.manage`). Job posts and the careers page's
   applications: stage, notes, short-lived file links (§6.13).
 - **Ask AI, owner** (`/ai/usage`, `/ai/model-settings`; `staff.remove`). Usage
   counts and approximate cost; the site's allowed models and default
@@ -196,16 +218,16 @@ logs its code once (`scheduler_scope_missing`, …) and the others run.
 Schema `app`. Every table carries `workspace_id` except `contacts` and
 `rate_limit_buckets`. A workspace **is a site**.
 
-| Group        | Tables                                                                                                                                                                                                                                                                            |
-| ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Sites, staff | `workspaces`, `memberships` (pending, active or revoked; `display_name`, `notification_email`), `roles`, `membership_roles`, `permissions`, `membership_permissions`, `service_credentials` (`scopes`, `lead_types`)                                                              |
-| CRM          | `contacts` (global, unique by `lower(btrim(email))`), `leads`, `lead_activities` (the append-only timeline), `lead_tasks`, `draft_grants`, `lead_identities` (append-only), `site_counters`, `idempotency_keys`, `change_requests`, `tracking_challenges`, `tracking_order_links` |
-| Properties   | `properties` (built-in overrides and custom properties; tombstones keep keys reserved), `property_layouts`, `saved_views`, `plans`                                                                                                                                                |
-| Documents    | `files`, `file_revisions`, `file_review_events`, `file_object_deletions`                                                                                                                                                                                                          |
-| Email        | `workspace_email_settings`, `email_templates`, `email_template_versions` (append-only), `email_messages`, `email_provider_events`, `email_suppressions`, `marketing_consents`, `follow_up_schedules`, `deleted_email_messages`                                                    |
-| Automations  | `automations`, `automation_versions`, `automation_runs`, `automation_step_runs` (append-only), `automation_waits`, `automation_timers`                                                                                                                                            |
-| Ask AI       | `ai_turns` (counts per turn, no text, 90 days), `ai_automation_proposals`, `ai_conversations`, `ai_messages` (written once), `ai_attachments` (rows only; bytes in the `documents` bucket), `ai_model_settings`                                                                   |
-| Operations   | `outbox_jobs`, `outbox_job_alerts`, `audit_events` (redaction-only updates), `rate_limit_buckets`                                                                                                                                                                                 |
+| Group        | Tables                                                                                                                                                                                                                                                                               |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Sites, staff | `workspaces`, `memberships` (pending, active or revoked; `display_name`, `notification_email`), `roles`, `membership_roles`, `permissions`, `membership_permissions`, `service_credentials` (`scopes`, `lead_types`)                                                                 |
+| CRM          | `contacts` (global, unique by `lower(btrim(email))`), `leads`, `lead_activities` (the append-only timeline), `lead_tasks`, `draft_grants`, `lead_identities` (append-only), `site_counters`, `idempotency_keys`, `change_requests`, `tracking_challenges`, `tracking_order_links`    |
+| Properties   | `properties` (built-in overrides and custom properties; tombstones keep keys reserved), `property_layouts`, `saved_views`, `plans`                                                                                                                                                   |
+| Documents    | `files`, `file_revisions`, `file_review_events`, `file_object_deletions`                                                                                                                                                                                                             |
+| Email        | `workspace_email_settings`, `email_templates`, `email_template_versions` (append-only), `email_messages`, `email_provider_events`, `email_suppressions`, `marketing_consents`, `follow_up_schedules`, `deleted_email_messages`                                                       |
+| Automations  | `automations`, `automation_versions`, `automation_runs`, `automation_step_runs` (append-only), `automation_waits`, `automation_timers`, `automation_connections` (sealed keys), `app_subscriptions` (what each connection is told), `app_keys` (hashed, revoked rather than deleted) |
+| Ask AI       | `ai_turns` (counts per turn, no text, 90 days), `ai_automation_proposals`, `ai_conversations`, `ai_messages` (written once), `ai_attachments` (rows only; bytes in the `documents` bucket), `ai_model_settings`                                                                      |
+| Operations   | `outbox_jobs`, `outbox_job_alerts`, `audit_events` (redaction-only updates), `rate_limit_buckets`                                                                                                                                                                                    |
 
 **Tenancy.** `withTenantTx` opens a transaction and sets `app.workspace_id`
 and `app.actor_id` with `set_config(…, true)`; every `tenantPolicy` requires
@@ -233,29 +255,40 @@ Every legacy row is also in `app.leads` under its own id
 
 **Seeded sites.** `getcanadasim` (`10000000-0000-4000-8000-000000000101`)
 and `canadawide` (`…102`, domain `canadawideinternet.com`), each with the
-roles and six permissions (a role added later, such as `hiring`, gets its row on the first invitation that names it). The test site `intake-check`
+roles and six permissions (a role added later, such as `manager`, gets its row on the first invitation that names it). The test site `intake-check`
 (`abf5dabe-5fcc-4976-a3d1-d4b1838dd39f`) has no members, roles, site keys,
 email settings or automations, by design.
 
 ## 4. Identity, roles, permissions
 
-Roles: `owner` (everything), `leads` (`workspace.read`, `lead.manage`),
-`orders` (`order.manage`, `order.override`), `finance` (`financial.read`,
-`invoice.approve`), `partners`, `content`, `viewer` (read only), `hiring`
-(`workspace.read`, `hiring.manage`: job posts and applications, no lead
-detail or money).
+Three roles are in use (owner's decision, 24 December 2026), one per member
+and site:
 
-Actions: `workspace.read`, `lead.manage`, `order.manage`, `order.override`,
+| Role      | Shown as | Actions                                                                                                          |
+| --------- | -------- | ---------------------------------------------------------------------------------------------------------------- |
+| `owner`   | Owner    | Everything                                                                                                       |
+| `manager` | Manager  | An agent's, and `lead.archive`, `order.override`, `plan.manage`, `staff.invite` and `staff.remove` (agents only) |
+| `leads`   | Agent    | `workspace.read`, `lead.manage`, `order.manage`, `document.download`, `sensitive.reveal`, `hiring.manage`        |
+
+The stored name of Agent stays `leads`, so saved data and history keep their
+meaning. `orders`, `partners`, `finance`, `content`, `viewer` and `hiring` are
+retired: they stay in the enum and in `authorization.ts` for history, but an
+invitation or a role change accepts only `assignableStaffRoleNames`.
+
+Actions: `workspace.read`, `lead.manage`, `lead.archive`, `order.manage`,
+`order.override`, `plan.manage`, `hiring.manage`,
 `staff.invite`, `staff.remove`, `staff.roles.manage`, `document.download`,
 `financial.read`, `export.bulk`, `lead.export`, `record.delete`,
 `invoice.approve`, `integration.manage`, `sensitive.reveal`,
 `property.manage`, `revenue.view`.
 
-- `sensitive.reveal`, `property.manage` and `revenue.view` (every money
-  figure) are owner only.
-- `order.override` belongs to `owner` and `orders`; no individual permission
+- `property.manage`, `revenue.view` (every money figure) and
+  `staff.roles.manage` are owner only.
+- `sensitive.reveal` belongs to all three roles in use; every SIN opened is
+  audited with who and when.
+- `order.override` belongs to `owner` and `manager`; no individual permission
   grants it.
-- `lead.export` belongs to `owner`, `leads`, `orders` and `finance`, or the
+- `lead.export` belongs to `owner`, or the
   individual `bulk_export` permission (as a deny it also takes it away).
 - Per-member overrides (`membership_permissions`, allow or deny) map to
   `document.download` through `integration.manage`; a deny always wins.
@@ -266,10 +299,16 @@ Actions: `workspace.read`, `lead.manage`, `order.manage`, `order.override`,
 `decideAccess` is pure; `createAuthorize` loads then decides
 (`apps/backend/src/staff/authorization.ts`). Authorization is re-read from
 the database on every request, so a revoked member is out on their next call.
-There is no multi-factor step (owner decision, 2026-10-25).
+With `STAFF_MFA_REQUIRED=1`, `requireStaffSession` also refuses
+(`403 mfa_required`) a session that has not passed the authenticator-code step
+(owner decision, 2026-12-22, replacing 2026-10-25's "no multi-factor step").
+A privileged action still needs only the role or permission that grants it.
+The admin's `/login/verify` sets up the authenticator app the first time and
+asks for its code after that. The switch is off for Canadian Plans (owner decision,
+2026-12-23) and `/join` has no such step.
 
 **Staff sign-in.** The admin signs the user in with Supabase Auth in the
-browser (email and password). An owner's invitation queues a
+browser (email and password, or [Google](RUNBOOKS/google-sign-in.md) when enabled). An owner's invitation queues a
 `staff_invitation_email` job in the same transaction (`staff/invitation-email.ts`),
 linking to `/join`; there the person's email is checked first by the public,
 IP-limited `POST /api/v1/join/check` (`routes/join.ts`, SECURITY DEFINER
@@ -286,6 +325,8 @@ can keep working that long, while a removed membership stops at the next
 request.
 
 ## 5. How a website integrates
+
+For new server-side final submissions see the [v1 intake pilot](RUNBOOKS/site-intake.md).
 
 1. An owner creates a site key in the admin (Settings → Integrations) with
    the scopes `leads:write`, `uploads:customer` and, for customer tracking,
@@ -391,7 +432,7 @@ lead type. A **saved view** is one member's private copy of the inbox state
 (never the free-text search or the page), at most 30 per person per site.
 
 A **plan** is something a site sells, for one order lead type (`sim_order`,
-`internet` or `mobility`): name, price in cents (CAD), billing period
+`internet` or `mobility`): name, price in cents (CAD or USD), billing period
 (`one_time`, `month`, `30_days`, `90_days`, `year`), whether payment is
 required, required documents, a staff-only commission, custom values
 (**plan properties**, each with a _Show on website_ switch) and a position.
@@ -427,8 +468,7 @@ The **override** moves an order
 on without them: action `order.override` and a reason of 1–2000 characters,
 recorded as a `documents_override` timeline entry and a
 `lead.documents_overridden` audit. Moving a stage still needs `lead.manage`,
-so in practice the override is for the owner or a member with both the Leads
-and Orders roles. The timeline and audit name field keys, never values.
+so in practice the override is for the owner and managers. The timeline and audit name field keys, never values.
 
 ### 6.4 Submission and rescued checkouts
 
@@ -539,7 +579,11 @@ are written in a small markup (`email/markup.ts`) with **fill-ins** in braces
 such as `{first name}` (`EMAIL_FILL_IN_KEYS`; site-made templates also take
 `{prop:<key>}` for properties a customer may see); a misspelt or disallowed
 fill-in is refused on save. The backend renders a mail when it queues it, so
-the outbox job only sends it. Three emails are **always sent** when the site
+the outbox job only sends it. A button or link may also be a phone number
+(`tel:+…`). A template that holds `[layout: cards]` on its own line is drawn,
+in the `hero` style, with its card look (values on one left edge, boxed and
+joined steps, a larger opening line); other templates are unchanged. Three
+emails are **always sent** when the site
 has a sender, with no flow controlling them: `tracking_code`,
 `change_approved` and `change_rejected`.
 
@@ -578,7 +622,33 @@ sequence) and `wait`.
   longer usable is skipped whole and marked "Needs attention".
 - A `notify_staff` step mails the member's verified sign-in address
   (`memberships.notification_email`), which is never shown.
+  It may also mail up to five addresses with no account here (`emails`), and
+  with `includeDetails` it sends the **lead alert**: everything the customer
+  submitted, date of birth included, under the site's own name, colour and
+  sender (`automations/lead-alert-email.ts`). Activating a step with the
+  details needs `lead.manage`, the job carries only the lead's id, and a lead
+  archived, restricted or erased before the send is not mailed. Ask AI sees
+  how many outside addresses a step has, never which.
 - A Test run mails only the caller's own address.
+
+### 6.8a Connected apps
+
+The general link between a site and any other app; the how-to is
+[RUNBOOKS/connected-apps.md](RUNBOOKS/connected-apps.md). Signals out:
+`emitAppEvent` (`apps/emit.ts`) runs in the transaction of the write that
+caused the event and queues one `app_event` job per subscribed connection. The
+job names what changed, never a value; the handler (`apps/events.ts`) reads the
+lead when it sends. Actions in: `/api/v1/apps` (`routes/apps.ts`) with a
+`cpak_…` key (`apps/session.ts`), which names its site and its permissions. A
+lead, note or task is written through the same store as staff's, with the key's
+id as the actor and the key's name as `appName` on the timeline. An app's email
+(`apps/store.ts`) is checked and queued under the lead's lock, and answers
+`stop` when its series should end; a `follow_up` carries an unsubscribe link
+and the `List-Unsubscribe` headers. Until migrations 0076 and 0077 are applied
+no app is told anything and the page says so. The screens are the central admin's
+Developers section (`components/developers`), one site at a time; they call the
+site's own routes, which need `integration.manage`. The Message log is the
+`app_event` jobs, so it holds no customer value.
 
 ### 6.9 Reports
 
@@ -653,7 +723,7 @@ is a `draft` until the website submits it with its CV (and its voice note
 when the job requires one); staff see only submitted ones. It copies the job's
 title and question as they were, so a later edit never changes what someone
 answered. A "No" to the question sets `flagged`, never a refusal. Stages:
-New, Shortlisted, Hired, Rejected. Files are `app.files` rows with
+New, Shortlisted, Called for interview, No show, Hired, Rejected. Files are `app.files` rows with
 `record_type = 'job_application'` (`cv`, `voice_note`), sniffed like any
 document; lead routes cannot reach them, nor hiring routes a lead's.
 Submitting queues the `application_received` email. Moving a submitted

@@ -2,13 +2,19 @@ import { sql, type SQL } from 'drizzle-orm';
 import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
 
+import { measurePhase, startPhase } from './timings.js';
 import { schema } from './schema.js';
 import { postgresSsl, sslModeFromEnv, type SslMode } from './ssl.js';
 
 export * from './schema.js';
+export { measurePhase, withStaffTimings } from './timings.js';
 export { postgresSsl, sslModeFromEnv, type SslMode } from './ssl.js';
 
+// Opt in explicitly. An extra field in a request body cannot change the limit.
+export const statementTimeoutMs = Symbol('statementTimeoutMs');
+
 export interface TenantContext {
+  [statementTimeoutMs]?: number;
   workspaceId: string;
   actorId: string;
 }
@@ -28,6 +34,18 @@ export interface WebsiteCredentialResolution {
   workspaceId: string;
   scopes: string[];
   revoked: boolean;
+}
+
+/** A connected app's key as the pre-tenant lookup answers it (migration 0077). */
+export interface AppKeyResolution {
+  /** The key's own row id, the actor of what is done with it. */
+  keyId: string;
+  workspaceId: string;
+  name: string;
+  permissions: string[];
+  revoked: boolean;
+  /** Its last use is not noted in the last five minutes. */
+  useDue: boolean;
 }
 
 export interface RateLimitResult {
@@ -54,6 +72,7 @@ export interface DatabaseClient {
   withActorTx<T>(actorId: string, fn: (tx: TenantTransaction) => Promise<T> | T): Promise<T>;
   withTenantTx<T>(ctx: TenantContext, fn: (tx: TenantTransaction) => Promise<T> | T): Promise<T>;
   resolveWebsiteCredential(secretHash: string): Promise<WebsiteCredentialResolution | undefined>;
+  resolveAppKey(secretHash: string): Promise<AppKeyResolution | undefined>;
   rateLimitHit(input: RateLimitInput): Promise<RateLimitResult>;
   /**
    * Pre-sign-in: whether the address has a staff invitation still claimable
@@ -105,19 +124,28 @@ function uuidLiteral(value: string): string {
  * Every tenant transaction's default limits (audit L-8): one slow statement or
  * a transaction left open could otherwise hold one of the few pooled
  * connections until the pooler gives up, and stall intake. A read that needs
- * longer (or less) sets its own `statement_timeout` with `set_config(…, true)`
+ * longer can still set its own `statement_timeout` with `set_config(…, true)`
  * after this, which wins for the rest of the transaction.
  */
 export const TENANT_STATEMENT_TIMEOUT_MS = 15_000;
 export const TENANT_IDLE_IN_TRANSACTION_TIMEOUT_MS = 30_000;
 
-export function tenantContextStatement(ctx: { workspaceId?: string; actorId: string }): string {
+export function tenantContextStatement(ctx: {
+  workspaceId?: string;
+  actorId: string;
+  [statementTimeoutMs]?: number;
+}): string {
+  const timeout = ctx[statementTimeoutMs] ?? TENANT_STATEMENT_TIMEOUT_MS;
+  // Only a bounded positive integer can reach the unparameterized statement.
+  if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > TENANT_STATEMENT_TIMEOUT_MS) {
+    throw new Error('invalid tenant statement timeout');
+  }
   const settings: string[] = [];
   if (ctx.workspaceId !== undefined) {
     settings.push(`set_config('app.workspace_id', ${uuidLiteral(ctx.workspaceId)}, true)`);
   }
   settings.push(`set_config('app.actor_id', ${uuidLiteral(ctx.actorId)}, true)`);
-  settings.push(`set_config('statement_timeout', '${TENANT_STATEMENT_TIMEOUT_MS}', true)`);
+  settings.push(`set_config('statement_timeout', '${timeout}', true)`);
   settings.push(
     `set_config('idle_in_transaction_session_timeout', '${TENANT_IDLE_IN_TRANSACTION_TIMEOUT_MS}', true)`,
   );
@@ -134,6 +162,12 @@ export function tenantContextStatement(ctx: { workspaceId?: string; actorId: str
 export const contextWorkspaceId = sql.raw(
   `nullif(current_setting('app.workspace_id', true), '')::uuid`,
 );
+
+/**
+ * A UUID as a literal, for a statement that then needs no bind parameters and
+ * so no describe round trip (see `tenantContextStatement`); throws on anything else.
+ */
+export const uuidSql = (value: string): SQL => sql.raw(`${uuidLiteral(value)}::uuid`);
 
 /** What a rate-limit key may hold to travel as a literal: no quote, no backslash, nothing else. */
 const LITERAL_BUCKET_KEY = /^[A-Za-z0-9:._-]{1,200}$/;
@@ -164,22 +198,42 @@ export function rateLimitStatement({ bucketKey, windowSeconds, maxCount }: RateL
  * half-open, each "idle in transaction" after its `begin`, and every request,
  * staff sign-in included, waited on them until someone ended them by hand).
  * Nothing here is allowed to wait forever: a connection that cannot connect in
- * 10 s fails, one idle for 20 s is closed, every connection is replaced after
- * 10 minutes, and TCP keepalive probes a silent peer every 15 s. The database
- * side has the matching guard: role `app_runtime` carries
- * `idle_in_transaction_session_timeout = 30s` (docs/RUNBOOKS/database.md).
+ * 10 s fails, TCP keepalive starts probing a silent peer after 15 s, and every
+ * connection is replaced after 30 minutes. The database side has the matching
+ * guard: role `app_runtime` carries `idle_in_transaction_session_timeout = 30s`
+ * (docs/RUNBOOKS/database.md).
+ *
+ * An idle connection is kept for 10 minutes. Opening one costs a request 600
+ * to 900 ms, and with the earlier 20 s about one staff request in five paid it
+ * (production, 2026-12-24). Supavisor does not close idle clients itself, and
+ * an idle client in transaction mode holds no database connection.
  */
 export const RUNTIME_CONNECTION_TIMEOUTS = {
   connect_timeout: 10,
-  idle_timeout: 20,
-  max_lifetime: 60 * 10,
+  idle_timeout: 60 * 10,
+  max_lifetime: 60 * 30,
   keep_alive: 15,
 } as const;
+
+/**
+ * One statement in flight per connection. By default postgres.js writes the
+ * next statement (often another request's `begin`) behind a parameterless one
+ * that is still unanswered. Supavisor in transaction mode takes the server
+ * connection back at the first answer, so that `begin` is left open on it
+ * with its reply lost: the request hangs until the 30 s
+ * idle-in-transaction timeout, and whoever gets the server connection next is
+ * inside someone else's transaction (incidents 2026-12-21 to 2026-12-23).
+ *
+ * `0` needs patches/postgres@3.4.9.patch: unpatched, `begin` fails with
+ * UNSAFE_TRANSACTION (porsager/postgres#1264), and `1` still lets one through.
+ */
+const NO_PIPELINING = { max_pipeline: 0 } as const;
 
 function createClient(options: DatabaseClientOptions) {
   return postgres(options.connectionString, {
     max: options.maxConnections ?? 1,
     ...RUNTIME_CONNECTION_TIMEOUTS,
+    ...NO_PIPELINING,
     prepare: false,
     ssl: postgresSsl(options.ssl, process.env.DATABASE_SSL_CA),
   });
@@ -196,18 +250,24 @@ export function createDatabaseClient(options: DatabaseClientOptions): DatabaseCl
   const sqlClient = createClient(options);
   const db = drizzle(sqlClient, { schema });
 
+  function transaction<T>(
+    context: { actorId: string; workspaceId?: string },
+    run: (tx: TenantTransaction) => Promise<T> | T,
+  ): Promise<T> {
+    // Drizzle enters this callback after checkout and BEGIN. The driver
+    // does not expose a separate pool wait time here.
+    const acquired = startPhase('poolAndBeginMs');
+    return db.transaction(async (tx) => {
+      acquired();
+      await measurePhase('contextMs', () => tx.execute(sql.raw(tenantContextStatement(context))));
+      return measurePhase('workMs', () => run(tx));
+    });
+  }
+
   return {
     db,
-    withActorTx: (actorId, fn) =>
-      db.transaction(async (tx) => {
-        await tx.execute(sql.raw(tenantContextStatement({ actorId })));
-        return fn(tx);
-      }),
-    withTenantTx: (ctx, fn) =>
-      db.transaction(async (tx) => {
-        await tx.execute(sql.raw(tenantContextStatement(ctx)));
-        return fn(tx);
-      }),
+    withActorTx: (actorId, fn) => transaction({ actorId }, fn),
+    withTenantTx: transaction,
     // Pre-tenant website bootstrap: resolve a credential
     // to its own workspace/scopes/revocation through the SECURITY DEFINER
     // function without any caller-supplied workspace and without tenant context.
@@ -230,6 +290,19 @@ export function createDatabaseClient(options: DatabaseClientOptions): DatabaseCl
           }
         : undefined;
     },
+    resolveAppKey: async (secretHash) => {
+      const rows = await db.execute<{ [key: string]: unknown } & AppKeyResolution>(sql`
+        select
+          id as "keyId",
+          workspace_id as "workspaceId",
+          name,
+          permissions,
+          revoked,
+          use_due as "useDue"
+        from app.resolve_app_key(${secretHash})
+      `);
+      return rows[0];
+    },
     rateLimitHit: async (input) => {
       const rows = await db.execute<RateLimitRow>(rateLimitStatement(input));
       const row = rows[0];
@@ -250,19 +323,20 @@ export function createDatabaseClient(options: DatabaseClientOptions): DatabaseCl
     },
     // Every staff request's authorization read: one autocommit call with the
     // ids as literals, so one round trip instead of a transaction's four.
-    staffAccessSnapshot: async (ctx) => {
-      const rows = await db.execute<StaffAccessRow & { [key: string]: unknown }>(
-        sql.raw(`
-          select
-            membership_id as "membershipId",
-            status,
-            role_names as "roleNames",
-            permission_rows as "permissionRows"
-          from app.staff_access_snapshot(${uuidLiteral(ctx.workspaceId)}, ${uuidLiteral(ctx.actorId)})
-        `),
-      );
-      return rows[0];
-    },
+    staffAccessSnapshot: (ctx) =>
+      measurePhase('accessMs', async () => {
+        const rows = await db.execute<StaffAccessRow & { [key: string]: unknown }>(
+          sql.raw(`
+            select
+              membership_id as "membershipId",
+              status,
+              role_names as "roleNames",
+              permission_rows as "permissionRows"
+            from app.staff_access_snapshot(${uuidLiteral(ctx.workspaceId)}, ${uuidLiteral(ctx.actorId)})
+          `),
+        );
+        return rows[0];
+      }),
     ping: async (timeoutMs) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
@@ -348,6 +422,11 @@ export function resolveWebsiteCredential(
   secretHash: string,
 ): Promise<WebsiteCredentialResolution | undefined> {
   return getDefaultClient().resolveWebsiteCredential(secretHash);
+}
+
+/** Connected apps: resolve a key's hash to its site, name and permissions. */
+export function resolveAppKey(secretHash: string): Promise<AppKeyResolution | undefined> {
+  return getDefaultClient().resolveAppKey(secretHash);
 }
 
 /** Records one hit against a bounded per-key rate-limit window and reports whether it is allowed. */

@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm';
-import { type TenantTransaction } from '@canadian-plans/db';
+import { uuidSql, type TenantTransaction } from '@canadian-plans/db';
 import {
   RELATED_LEADS_LIMIT,
   leadActivitySchema,
@@ -215,6 +215,7 @@ export async function selectLeadWithWork(
   leadId: string,
   catalog: PropertyCatalog,
 ): Promise<LeadWithWork | undefined> {
+  // The ids as literals: with no bind parameters it is one round trip, not two.
   const [row] = await tx.execute<
     LeadRow &
       SubmittedFromRow & {
@@ -265,8 +266,8 @@ export async function selectLeadWithWork(
           'createdAt', ${iso('k.created_at')},
           'updatedAt', ${iso('k.updated_at')}
         ) order by
-          (k.status in ('open', 'in_progress')) desc,
-          case when k.status in ('open', 'in_progress') then k.due_at end asc nulls last,
+          (k.status in ('backlog', 'open', 'in_progress', 'in_review')) desc,
+          case when k.status in ('backlog', 'open', 'in_progress', 'in_review') then k.due_at end asc nulls last,
           k.updated_at desc,
           k.id
         ), '[]'::json)
@@ -327,8 +328,8 @@ export async function selectLeadWithWork(
       ${PENDING_REQUEST_JSON} as "changeRequest"
     from app.leads l
     ${OPEN_TASK_SUMMARY}
-    where l.workspace_id = ${workspaceId}
-      and l.id = ${leadId}
+    where l.workspace_id = ${uuidSql(workspaceId)}
+      and l.id = ${uuidSql(leadId)}
       and l.customer_data_restricted_at is null
   `);
   if (!row) return undefined;
@@ -393,7 +394,7 @@ export interface TaskFilters {
   workspaceId: string;
   actorId: string;
   assignee: TaskAssigneeFilter;
-  /** One status, or `active` for `open` and `in_progress` together. */
+  /** One status, or `active` for all unfinished stages. */
   status: TaskStatusFilter;
   /** Only tasks due on or before this calendar day (an undated task never is). */
   dueBy?: string;
@@ -427,7 +428,7 @@ export async function selectWorkspaceTasks(
   const due = filters.dueBy ? sql`k.due_at < ${dueCutoff(filters.dueBy)}` : sql`true`;
   const status =
     filters.status === 'active'
-      ? sql`k.status in ('open', 'in_progress')`
+      ? sql`k.status in ('backlog', 'open', 'in_progress', 'in_review')`
       : sql`k.status = ${filters.status}`;
   const completed = filters.completedSince
     ? sql`k.completed_at >= ${`${filters.completedSince}T00:00:00.000Z`}::timestamptz`

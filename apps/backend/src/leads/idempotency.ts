@@ -9,6 +9,21 @@ import { idempotencyKeys, type TenantTransaction } from '@canadian-plans/db';
  */
 export const IDEMPOTENCY_REPLAY_WINDOW_MS = 24 * 60 * 60 * 1000;
 
+/**
+ * Whether a website lead create must carry an `Idempotency-Key` (GCS-133).
+ * `optional` (the default) keeps clients that send none working and logs
+ * `lead_submission_without_key` with the credential id, so the rollout can see
+ * who still omits it; `required` refuses such a create with a 400 before any
+ * write. Read per request from `WEBSITE_LEAD_IDEMPOTENCY`, so a deployment
+ * switches with an environment change and a restart; any other value is
+ * `optional`.
+ */
+export type LeadKeyPolicy = 'optional' | 'required';
+
+export function leadKeyPolicy(env: NodeJS.ProcessEnv = process.env): LeadKeyPolicy {
+  return env['WEBSITE_LEAD_IDEMPOTENCY']?.trim() === 'required' ? 'required' : 'optional';
+}
+
 /** The one scope website lead submission keys live in (`idempotency_keys_scope_check`). */
 const LEAD_SUBMISSION_SCOPE = 'lead_submission';
 
@@ -58,6 +73,11 @@ export function withoutSubmittedFrom<T extends { submittedFrom?: unknown }>(
   return rest;
 }
 
+/** The CanadaWide receipt RPC binds the exact JSON emitted by the storefront. */
+export function receiptRequestFingerprint(value: unknown): string {
+  return `sha256:${createHash('sha256').update(JSON.stringify(value)).digest('hex')}`;
+}
+
 /** The only form an idempotency key is stored or compared in; the raw key is never kept. */
 export function idempotencyKeyHash(key: string): string {
   return createHash('sha256').update(key, 'utf8').digest('hex');
@@ -66,6 +86,8 @@ export function idempotencyKeyHash(key: string): string {
 export interface IdempotencyInput {
   keyHash: string;
   fingerprint: string;
+  /** A fallback receipt stays bound until operational retention prunes it. */
+  preserveClaim?: boolean;
 }
 
 /**
@@ -128,7 +150,10 @@ export async function claimIdempotencyKey(
     .for('update');
   if (!row) throw new Error('idempotency_claim_missing');
 
-  if (input.now.getTime() - row.createdAt.getTime() > IDEMPOTENCY_REPLAY_WINDOW_MS) {
+  if (
+    !input.preserveClaim &&
+    input.now.getTime() - row.createdAt.getTime() > IDEMPOTENCY_REPLAY_WINDOW_MS
+  ) {
     // Past the window the key starts over, in place, for this request.
     await tx
       .update(idempotencyKeys)

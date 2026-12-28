@@ -203,6 +203,44 @@ Every file in it is encrypted to the recovery recipient and stored as
   holds as available whose object storage no longer has (staff deleted it
   while the run was copying, or it was lost) leaves the run green **with a
   warning** (below).
+- `buckets/<bucket>/<id>`: (Canadian Plans keeps its files in Cloudflare R2, where only the documents
+  bucket and `BACKUP_REQUIRED_BUCKETS` are copied, never the whole account.
+  The buckets named below are GT Sales'.) Every other object of every Storage bucket the
+  project lists (GCS-138, added 2026-12-20): CanadaWide's ID photos in
+  `mobility-ids`, the blog images in `blog-images`, and the old Get Canada
+  Sim order uploads and partner licences under `orders/` and `partners/` in
+  `documents`, plus any bucket added later. `<id>` is a hash of the bucket
+  and key, so no archive name, log line or error carries a key; only the
+  encrypted manifest (`bucketObjects`) maps each one back. A document
+  already copied under `objects/` is recorded there, not copied twice.
+  The run **fails** (`BackupCoverageError`, `coverageProblems` in the log)
+  when a required bucket (the documents bucket, and any named in
+  `BACKUP_REQUIRED_BUCKETS`) is gone, when an object arrives different from its listing, or
+  when a file a dumped legacy row points at is not in Storage
+  (`public.mobility_id_uploads` and `public.mobility_leads_status`
+  `id_file_path`, `public.orders` passport/permit/contract/SIM photo paths,
+  `public.partners.license_path`, `public.posts.cover_path`). Unlike a CRM
+  document, nothing else records those files, so a gap there is not a
+  warning. An object listed and then deleted before it was read is only
+  counted (`counts.vanishedBucketObjects`).
+- **The shared file store (from 2026-12-21).** The files above are not kept
+  under the run any more: each is stored once, encrypted, at
+  `files/<sha-256>.enc`, and a run's manifest names the blob that holds each
+  artifact (`stored`). A run downloads from Supabase only what is new or
+  changed: a listed object whose MD5 and size match a zero-byte marker
+  `files/md5/<md5>-<size>/<sha-256>` written when its blob was stored is not
+  downloaded, and a referenced document must also match its row's checksum.
+  Supabase counts every download against the free plan's 5 GB a month, and
+  the full copy had reached about 460 MB a night. A blob whose newest copy is
+  more than 20 days old is read back from B2 and written again, so every
+  file a recent run needs keeps a locked copy younger than the 30-day Object
+  Lock (manifest exclusion `stored_files_not_refreshed` if that could not
+  run). Each run also writes `files.txt`, the plaintext list of blob hashes
+  it needs, which the retention job reads to delete only blobs (and markers)
+  no retained run lists; it leaves the store alone while an attempt may
+  still be uploading. `BACKUP_FILE_STORE=skip` returns to a full copy per
+  run. The log line's `downloadedObjectCount` and `downloadedBytes` show
+  what a night really pulled from Supabase.
 - `manifest.json`: written last. It lists every file with its size and
   SHA-256, the row count of every table, the tool versions and what the run
   left out (`exclusions`).
@@ -493,9 +531,11 @@ redo every deletion made since that restore point.
   is touched, a run counts as complete only once its manifest (uploaded last)
   exists, and `heartbeat/latest.json` is never deleted. A human read the dry
   run once, at step 7. Its log lists `candidateRunIds` every week.
-- **Size:** each run stores the full document set, not changes. Today that
-  is about 90 MiB a run, so 42 points are about 3.7 GiB, plus up to 30 days
-  of pruned versions kept by the lifecycle rule (step 3). B2 stores 10 GB
+- **Size:** since 2026-12-21 each file is stored once (the file store, §2),
+  so the archive is about one copy of Storage (about 450 MB on that date)
+  plus each run's database dump (about 25 MB) and blobs written again every
+  20 days, plus up to 30 days of pruned versions kept by the lifecycle rule
+  (step 3). B2 stores 10 GB
   free and bills per GB above that; downloads and the jobs' requests stay
   inside B2's free daily allowances. If documents grow, lower
   `RETENTION_DAILY_POINTS` in the retention environment.
@@ -503,6 +543,14 @@ redo every deletion made since that restore point.
 
 ## 10. What stops the schedule
 
+- **The second freshness check.** The backend's scheduler on Railway reads
+  the same heartbeat every hour with a read-only Backblaze key of its own
+  and emails the owner (`backup_stale`, detail `canadian-plans:railway:…`, every 6
+  hours while it lasts, then one `backup_current_again`), so a stopped
+  GitHub schedule is still heard about. It is on once the three
+  `BACKUP_MONITOR_B2_*` variables are set on the Railway service
+  (docs/ENV.md, "Backup freshness"); its log line is
+  `backup_freshness_checked`, or `backup_freshness_unconfigured` at boot.
 - **A paused Supabase project.** Free projects pause after a week without
   activity. A paused project refuses the dump, the backup fails and the
   monitor alerts within 26 hours. The backend's scheduler queries the
@@ -527,10 +575,9 @@ redo every deletion made since that restore point.
 
 ## Known gaps
 
-- **Legacy buckets.** `mobility-ids` (CanadaWide's ID photos, not yet
-  imported into `app.files`) and `blog-images` (public) are outside this
-  backup until CanadaWide's ID step moves to the CRM (docs/HANDOFF.md §5). Only the
-  `documents` bucket is copied.
+- **Legacy buckets** were outside this backup until 2026-12-20 (GCS-138);
+  every bucket is now copied (§2). Earlier restore points hold only the
+  referenced documents.
 - **`public.posts_backup_pickup_fix`** is a leftover one-off table. It is
   dumped like any other `public` table, which does no harm.
 - **An interrupted restore** (Ctrl-C) can leave the decrypted dump under

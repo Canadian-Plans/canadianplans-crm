@@ -1,6 +1,6 @@
 import postgres from 'postgres';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
-import { codePropertyCatalog } from '@canadian-plans/contracts';
+import { codePropertyCatalog, type LeadPropertyFilter } from '@canadian-plans/contracts';
 import { createDatabaseClient, type DatabaseClient } from '@canadian-plans/db';
 import { applyMigrations } from '@canadian-plans/db/migrations';
 
@@ -235,6 +235,113 @@ databaseTest('lead property filters, sorting and columns (staff-queries)', () =>
   afterAll(async () => {
     await database?.close();
     await admin?.end();
+  });
+
+  test('the summary names the properties each type holds data for', async () => {
+    const scope = { workspaceId: SITE, actorId: ACTOR };
+    const { types } = await work.summary({ ...scope, usedProperties: true });
+    const sim = types.find((entry) => entry.leadType === 'sim_order')?.usedProperties;
+    expect(sim).toEqual(expect.arrayContaining(['arrivalDate', 'gotVisa', 'permitType']));
+    // No SIM lead of the site has these, and an order default is not data.
+    expect(sim).not.toContain('shippingAddress');
+    expect(sim).not.toContain('paymentStatus');
+
+    // Asked for only by the inbox.
+    const plain = await work.summary(scope);
+    expect(plain.types.every((entry) => entry.usedProperties === undefined)).toBe(true);
+  });
+
+  test('filters by the lead’s own source and received day, and names the sources in use', async () => {
+    const ids = ['b1', 'b2', 'b3'].map((end) => `97000000-0000-4000-8000-0000000000${end}`);
+    const [facebook = '', direct = '', partner = ''] = ids;
+    for (const id of ids) {
+      await insertLead({
+        id,
+        workspaceId: OTHER_SITE,
+        leadType: 'mobility',
+        stage: 'new',
+        payload: {},
+      });
+    }
+    try {
+      // Dec 23 in Dhaka (+06:00) runs from 18:00 UTC on the 22nd to 18:00 UTC on the 23rd.
+      await admin`update app.leads set attribution = '{"utmSource":"fb","utmMedium":"paid"}'::jsonb,
+        created_at = '2026-12-22T18:00:00Z' where id = ${facebook}`;
+      await admin`update app.leads set created_at = '2026-12-22T17:59:59Z' where id = ${direct}`;
+      await admin`update app.leads set attribution = '{"partnerCode":"PT-1","partnerCodeMatched":true}'::jsonb,
+        created_at = '2026-12-23T18:00:00Z' where id = ${partner}`;
+      const found = async (where: readonly LeadPropertyFilter[]) => {
+        const page = await leadStore.listLeads({
+          workspaceId: OTHER_SITE,
+          actorId: ACTOR,
+          leadType: 'mobility',
+          where,
+          catalog: codePropertyCatalog,
+        });
+        return page.leads.map((lead) => lead.id).sort();
+      };
+      expect(await found([{ key: 'source', op: 'in', value: ['utm:fb/paid'] }])).toEqual([
+        facebook,
+      ]);
+      expect(await found([{ key: 'source', op: 'in', value: ['direct', 'partner:PT-1'] }])).toEqual(
+        [direct, partner],
+      );
+      const day = '2026-12-23T00:00:00+06:00';
+      expect(await found([{ key: 'createdAt', op: 'eq', value: day }])).toEqual([facebook]);
+      expect(await found([{ key: 'createdAt', op: 'gte', value: day }])).toEqual([
+        facebook,
+        partner,
+      ]);
+      expect(await found([{ key: 'createdAt', op: 'lte', value: day }])).toEqual([
+        facebook,
+        direct,
+      ]);
+
+      const { types } = await work.summary({
+        workspaceId: OTHER_SITE,
+        actorId: ACTOR,
+        usedProperties: true,
+      });
+      expect(types.find((entry) => entry.leadType === 'mobility')?.sources).toEqual(
+        expect.arrayContaining(['direct', 'partner:PT-1', 'utm:fb/paid']),
+      );
+    } finally {
+      await admin`delete from app.leads where id = any(${ids})`;
+    }
+  });
+
+  test('blank, archived, restricted and other sites’ values are not data; stored order and custom values are', async () => {
+    const lead = (payload: Record<string, string>) => ({
+      workspaceId: OTHER_SITE,
+      leadType: 'internet',
+      stage: 'new',
+      payload,
+    });
+    const ids = ['a1', 'a2', 'a3'].map((end) => `97000000-0000-4000-8000-0000000000${end}`);
+    const [active = '', trashed = '', restricted = ''] = ids;
+    await insertLead({ ...lead({ city: 'Regina', state: '  ', zip: '1' }), id: active });
+    await insertLead({ ...lead({ aptUnit: '4' }), id: trashed, trashed: true });
+    await insertLead({ ...lead({ postalCode: 'S4P' }), id: restricted, restricted: true });
+    try {
+      await admin`
+        update app.leads
+        set order_details = '{"planId":"70000000-0000-4000-8000-000000000001","courier":null}'::jsonb,
+            custom_values = '{"custom_tier":"gold"}'::jsonb
+        where id = ${active}
+      `;
+      const { types } = await work.summary({
+        workspaceId: OTHER_SITE,
+        actorId: ACTOR,
+        usedProperties: true,
+      });
+      expect(types.find((entry) => entry.leadType === 'internet')?.usedProperties).toEqual([
+        'city',
+        'custom_tier',
+        'plan',
+      ]);
+    } finally {
+      await admin`delete from app.leads where id = any(${ids})`;
+    }
   });
 
   test('filters by text (case-insensitive eq, escaped contains, empty, notEmpty)', async () => {

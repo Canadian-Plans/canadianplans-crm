@@ -5,7 +5,11 @@ import {
   aiAutomationTargetSchema,
   conditionSchema,
   STEP_ID_PATTERN,
+  walkDraftSteps,
   type AiAutomationProposalInput,
+  type FlowDraft,
+  type FlowDraftStep,
+  type NotifyStaffStep,
 } from '@canadian-plans/contracts';
 
 const duration = z.object({ amount: z.int().positive(), unit: z.enum(['hours', 'days']) }).strict();
@@ -50,6 +54,7 @@ const step: z.ZodType<Record<string, unknown>> = z.lazy(() =>
         'assign_lead',
         'update_lead',
         'notify_staff',
+        'send_data',
         'if_else',
         'wait',
       ]),
@@ -73,7 +78,25 @@ const step: z.ZodType<Record<string, unknown>> = z.lazy(() =>
       reassign: z.boolean().optional(),
       toAssignee: z.boolean().optional(),
       actorIds: z.array(reference).optional(),
+      includeDetails: z
+        .boolean()
+        .optional()
+        .describe(
+          'notify_staff, read only: the email shows the customer’s details. Kept as it is.',
+        ),
+      otherAddresses: z
+        .int()
+        .optional()
+        .describe('notify_staff, read only: how many addresses outside the team also get it.'),
       note: z.string().optional(),
+      connectionId: z
+        .string()
+        .nullable()
+        .optional()
+        .describe(
+          'send_data, read only: the app a person chose. An existing send_data step is kept as it is; on a new one the person chooses the app in the editor.',
+        ),
+      fields: z.array(z.string()).optional().describe('send_data, read only.'),
       condition: modelConditionGroup.nullable().optional(),
       then: z.array(step).optional(),
       else: z.array(step).optional(),
@@ -112,6 +135,7 @@ export const automationModelProposalSchema = z
                 leadTypes: z.array(z.string()).optional(),
                 leadType: z.string().nullable().optional(),
                 stage: z.string().nullable().optional(),
+                fromStage: z.string().optional(),
                 after: duration.nullable().optional(),
                 when: modelConditionGroup.nullable().optional(),
               })
@@ -126,6 +150,47 @@ export const automationModelProposalSchema = z
   })
   .strict();
 const record = z.record(z.string(), z.unknown());
+
+/**
+ * A stored definition as the model reads it: a notification's addresses
+ * outside the team are counted, never named (an address never goes to the AI
+ * provider). The model cannot change them or `includeDetails`;
+ * `keepStaffSettings` puts both back on the steps an edit keeps.
+ */
+export function definitionForModel(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(definitionForModel);
+  if (value === null || typeof value !== 'object') return value;
+  const entries = Object.entries(value).map(([key, item]): [string, unknown] =>
+    key === 'emails' && Array.isArray(item)
+      ? ['otherAddresses', item.length]
+      : [key, definitionForModel(item)],
+  );
+  return Object.fromEntries(entries);
+}
+
+/**
+ * What only a person sets, put back on the steps an edit keeps: who outside
+ * the team is mailed and what they see, and a `send_data` step whole (which
+ * app gets which details).
+ */
+export function keepStaffSettings(definition: FlowDraft, before: FlowDraft): FlowDraft {
+  const kept = new Map<string, Pick<NotifyStaffStep, 'emails' | 'includeDetails'>>();
+  const sends = new Map<string, FlowDraftStep & { kind: 'send_data' }>();
+  walkDraftSteps(before.steps, (item) => {
+    if (item.kind === 'send_data') sends.set(item.id, item);
+    if (item.kind !== 'notify_staff') return;
+    kept.set(item.id, {
+      ...(item.emails ? { emails: item.emails } : {}),
+      ...(item.includeDetails === undefined ? {} : { includeDetails: item.includeDetails }),
+    });
+  });
+  const copy = structuredClone(definition);
+  walkDraftSteps(copy.steps, (item) => {
+    if (item.kind === 'notify_staff') Object.assign(item, kept.get(item.id));
+    if (item.kind === 'send_data') Object.assign(item, structuredClone(sends.get(item.id)));
+  });
+  return copy;
+}
 function comparableName(name: string): string {
   return name.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
 }
@@ -209,6 +274,8 @@ export function normalizeAutomationProposal(
           actorIds: Array.isArray(s.actorIds) ? s.actorIds.map(member) : [],
           note: s.note ?? '',
         };
+      case 'send_data':
+        return { ...base, connectionId: null, note: s.note ?? '' };
       case 'if_else':
         return {
           ...base,
@@ -232,7 +299,13 @@ export function normalizeAutomationProposal(
     : t.kind === 'lead_submitted'
       ? { kind: t.kind, leadTypes: t.leadTypes ?? [], when }
       : t.kind === 'stage_entered'
-        ? { kind: t.kind, leadType: t.leadType ?? null, stage: t.stage ?? null, when }
+        ? {
+            kind: t.kind,
+            leadType: t.leadType ?? null,
+            stage: t.stage ?? null,
+            ...(t.fromStage !== undefined ? { fromStage: t.fromStage } : {}),
+            when,
+          }
         : t.kind === 'time_in_stage'
           ? {
               kind: t.kind,

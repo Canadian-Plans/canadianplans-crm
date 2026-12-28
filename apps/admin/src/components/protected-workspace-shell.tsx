@@ -5,9 +5,12 @@ import { useEffect, type ReactNode } from 'react';
 import { Button, SidebarInset, SidebarProvider } from '@canadian-plans/ui';
 
 import { describeError, isRetryable } from '../lib/error-text';
+import { secondStepPath } from '../lib/second-step';
+import { useSiteTheme } from '../lib/site-theme';
 
 import { AppSidebar } from './app-sidebar';
 import { homeSection, navAccess, sectionAllowed } from './nav-items';
+import { ProfileGate } from './profile-gate';
 import { useStaffSession } from './staff-session-provider';
 import { TopBar } from './top-bar';
 import { AssistantPanel } from './ai/assistant-panel';
@@ -35,7 +38,9 @@ function pageShape(pathname: string | null) {
     case 'automations':
       return subpage ? 'flow' : 'list';
     case 'settings':
-      return subpage === undefined || subpage === 'email' ? 'form' : 'list';
+      return subpage === undefined || subpage === 'email' || subpage === 'branding'
+        ? 'form'
+        : 'list';
     default:
       return 'list';
   }
@@ -72,6 +77,8 @@ export function ProtectedWorkspaceShell({
   const searchParams = useSearchParams();
   const staff = useStaffSession();
   const workspace = staff.workspaces.find((item) => item.slug === workspaceSlug);
+  // The open site's accent colour (Settings → Branding) across the whole admin.
+  useSiteTheme(workspace?.branding);
   // The CRM did not answer the access check (offline, a timeout, an outage):
   // that says nothing about the person's access, so it is shown here with a
   // retry instead of the "Access denied" page.
@@ -89,7 +96,11 @@ export function ProtectedWorkspaceShell({
   useEffect(() => {
     if (staff.status === 'signed_out') router.replace('/login');
     if (staff.status === 'error' && !unreachable) {
-      router.replace(`/denied?reason=${staff.reason ?? 'internal_error'}`);
+      router.replace(
+        staff.reason === 'mfa_required'
+          ? secondStepPath
+          : `/denied?reason=${staff.reason ?? 'internal_error'}`,
+      );
     }
     if (staff.status === 'signed_in' && !workspace) {
       router.replace('/denied?reason=workspace_not_found');
@@ -145,27 +156,29 @@ export function ProtectedWorkspaceShell({
   }
 
   return (
-    <SidebarProvider>
-      <AssistantProvider
-        key={`${workspace.id}:${workspace.membershipId}`}
-        actorIdentity={workspace.membershipId}
-        workspace={workspace}
-        accessToken={staff.accessToken ?? ''}
-        activeLeadId={activeLeadId(pathname, searchParams)}
-      >
-        <AppSidebar workspace={workspace.slug} />
-        <div className="crm-workspace flex min-w-0 flex-1 flex-col bg-background">
-          <TopBar workspace={workspace} />
-          <SidebarInset
-            id="main-content"
-            tabIndex={-1}
-            className="crm-content flex-1 p-4 outline-none md:p-6"
-          >
-            {children}
-          </SidebarInset>
-        </div>
-        <AssistantPanel />
-      </AssistantProvider>
-    </SidebarProvider>
+    <ProfileGate>
+      <SidebarProvider className="crm-shell">
+        <AssistantProvider
+          key={`${workspace.id}:${workspace.membershipId}`}
+          actorIdentity={workspace.membershipId}
+          workspace={workspace}
+          accessToken={staff.accessToken ?? ''}
+          activeLeadId={activeLeadId(pathname, searchParams)}
+        >
+          <AppSidebar workspace={workspace.slug} />
+          <div className="crm-workspace">
+            <TopBar workspace={workspace} />
+            <SidebarInset
+              id="main-content"
+              tabIndex={-1}
+              className="crm-content flex-1 p-4 outline-none md:p-6"
+            >
+              {children}
+            </SidebarInset>
+          </div>
+          <AssistantPanel />
+        </AssistantProvider>
+      </SidebarProvider>
+    </ProfileGate>
   );
 }

@@ -17,7 +17,7 @@ One backend and one admin for every Canadian Plans website. Websites keep their
 own repositories and send leads to the backend with a per-site key; staff work
 every site from this admin. The code was copied from the GT Sales CRM on
 2026-11-12 (itself a pruned copy of the Canadian Plans platform) and renamed,
-and brought up to date with it on 2026-11-19 and 2026-12-13
+and brought up to date with it on 2026-11-19, 2026-12-13 and 2026-12-26
 (docs/CANADIAN_PLANS.md); GT Sales' data, imports and deployment were not.
 Comments that name Get Canada Sim or CanadaWide describe where a form or rule
 was first modelled.
@@ -52,9 +52,11 @@ The numbers are cited from code comments ("AGENTS.md rule 7"); keep them.
    FORCE RLS in a custom migration (`drizzle-kit generate --custom` makes the
    empty file), and a seed/test touching it. Never edit an applied migration.
 4. **Staff authorization is per action** (`apps/backend/src/staff/authorization.ts`).
-   Roles: `owner`, `leads`, `orders`, `partners`, `finance`, `content`,
-   `viewer`, `hiring`. A privileged action needs only the role or per-member permission
-   that grants it; there is no authenticator-code step. Contact details, a
+   Roles in use: `owner`, `manager` and `leads` (shown as "Agent"; the stored
+   name stays `leads`). `orders`, `partners`, `finance`, `content`, `viewer`
+   and `hiring` are retired: kept in the enum, given to nobody. A privileged action needs only the role or per-member permission
+   that grants it; signing in needs an authenticator code where
+   `STAFF_MFA_REQUIRED=1`. Contact details, a
    lead's form, notes and tasks (and search, which would reveal them) are
    shown only to roles with `lead.manage`, `order.manage` or `financial.read`;
    every change to a lead needs `lead.manage`.
@@ -65,6 +67,8 @@ The numbers are cited from code comments ("AGENTS.md rule 7"); keep them.
    key also names the lead types it may send
    (`service_credentials.lead_types`): a create or a draft save of any other
    type is `403 lead_type_not_permitted` and writes nothing.
+   Other apps (n8n and the like) use their own key (`cpak_…`, `/api/v1/apps`),
+   hashed and revocable the same way, with a permission for each action.
 6. **Side effects go through the outbox** (`app.outbox_jobs`), never straight
    from a request handler: emails, analytics, alerts. Dedupe on
    `(workspace, job_type, dedupe_key)`. A mail the provider refuses outright
@@ -156,7 +160,8 @@ Backend paths are under `apps/backend/src/`, admin paths under
   `staff-leads.ts`, `staff-site.ts` (team, keys, jobs) and `staff-files.ts`
   over the shared `staff-context.ts`. Contracts and admin:
   `workspace-leads.ts`, `lead-work.ts`; admin `components/leads/`
-  (`stage-move-dialog.tsx`, `change-request-card.tsx`),
+  (`record-section.tsx` the details list and its closed dropdowns,
+  `stage-move-dialog.tsx`, `change-request-card.tsx`),
   `components/tasks/task-composer.tsx`.
 - **Export to Excel**: `leads/export/` (`store.ts`, `cells.ts` with the
   formula-injection guard, `workbook.ts`), `routes/lead-export.ts`. Contracts
@@ -178,6 +183,12 @@ Backend paths are under `apps/backend/src/`, admin paths under
   `inbound.ts`, `reply-address.ts`), `routes/email-settings.ts`,
   `routes/email.ts`. Contracts and admin: `customer-email.ts`; admin
   `components/email/`, `components/mail/`, `settings/email`.
+- **Site branding** (the CRM's per-site accent and logo, not customer
+  email): `branding/` (`store.ts`, `schema-probe.ts`),
+  `routes/branding.ts`. Contracts and admin: `site-branding.ts`; admin
+  `lib/site-theme.ts` (sets `--brand` on `<html>`), `lib/logo-image.ts`,
+  `components/site-mark.tsx`, `components/branding/`, `settings/branding`;
+  the accent tokens are mixed from `--brand` in `app/crm-theme.css`.
 - **Customer tracking**: `tracking/` (`secrets.ts`, `store.ts`, `service.ts`,
   `delivery.ts`, `change-requests.ts`), `routes/tracking.ts`. Contracts and
   admin: `tracking.ts`.
@@ -186,8 +197,8 @@ Backend paths are under `apps/backend/src/`, admin paths under
   `flow-store.ts`, `site.ts`, `records.ts`, `run.ts`),
   `routes/automations.ts`. Contracts and admin: `automation-keys.ts`,
   `automation-flows.ts`, `automation-api.ts`, `automations.ts`; admin
-  `components/automations/` (`canvas/`, `flow-list-view.tsx`,
-  `flow-words.ts`).
+  `components/automations/` (`flow-page.tsx`, `flow-steps.tsx`,
+  `step-forms.tsx`, `flow-words.ts`).
 - **Dashboard and reports**: `analytics/store.ts`,
   `analytics/web-analytics.ts`, `routes/analytics.ts`, `reports/store.ts`,
   `routes/reports.ts`. Contracts and admin: `analytics.ts`, `reports.ts`;
@@ -229,6 +240,8 @@ Also:
 - **The leads search** is kept in page state (`lib/lead-search-handoff.ts`
   carries it from Ctrl/Cmd K) and sent in the body of `POST …/leads/search`.
 - **The admin's CSP**: a per-request nonce in `src/proxy.ts` and `lib/csp.ts`.
+- **Plans on the websites**: every website reads its plans from here with the same
+  file, `packages/contracts/src/site-plans.ts` (docs/RUNBOOKS/website-plans.md).
 - **Tests**: `apps/backend/tests/` (unit, `*.integration.test.ts`,
   `isolation.spec.ts` the tenant-isolation gate, `e2e/harness.ts`),
   `apps/admin/e2e/` (README explains the compiled-out test session seam).

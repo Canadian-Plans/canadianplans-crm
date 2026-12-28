@@ -131,6 +131,125 @@ const leadStatusList = sql.raw(leadStatuses.map((status) => `'${status}'`).join(
 // Sites and staff access
 // ---------------------------------------------------------------------------
 
+// Append-only report defaults shared by central operators. Site configuration remains tenant-local.
+export const centralReportSettings = appSchema
+  .table(
+    'central_report_settings',
+    {
+      revision: integer('revision').primaryKey(),
+      actorId: uuid('actor_id').notNull(),
+      requestId: uuid('request_id').notNull().unique(),
+      days: integer('days').notNull(),
+      status: text('status').notNull(),
+      createdAt: createdAt(),
+    },
+    (table) => [
+      check('central_report_days_check', sql`${table.days} in (7,30,90)`),
+      check(
+        'central_report_status_check',
+        sql`${table.status} in ('all','incomplete','submitted')`,
+      ),
+      backupReadPolicy('central_report_settings'),
+    ],
+  )
+  .enableRLS();
+
+/**
+ * Each time a staff member signed in to the CRM, once per Supabase Auth session.
+ * Global: a sign-in belongs to the person, not to a site. Written and read only
+ * through `app.record_staff_sign_in` and `app.central_staff_sign_ins`.
+ */
+export const staffSignIns = appSchema
+  .table(
+    'staff_sign_ins',
+    {
+      id: uuid('id').defaultRandom().primaryKey(),
+      sessionId: uuid('session_id').notNull().unique(),
+      actorId: uuid('actor_id').notNull(),
+      createdAt: createdAt(),
+    },
+    (table) => [
+      index('staff_sign_ins_created_idx').on(table.createdAt, table.id),
+      backupReadPolicy('staff_sign_ins'),
+    ],
+  )
+  .enableRLS();
+
+/**
+ * A staff member's own photo, one per person for every site. A small raster
+ * data URL the browser made, as a site's logo is. Written and read only through
+ * `app.set_staff_photo` and `app.list_staff_photos`.
+ */
+export const staffPhotos = appSchema
+  .table(
+    'staff_photos',
+    {
+      actorId: uuid('actor_id').primaryKey(),
+      photoData: text('photo_data').notNull(),
+      updatedAt: updatedAt(),
+    },
+    (table) => [
+      check(
+        'staff_photos_photo_data_check',
+        sql`char_length(${table.photoData}) <= 40000 and ${table.photoData} ~ '^data:image/(png|jpeg|webp)\\u003bbase64,[A-Za-z0-9+/]+={0,2}$'`,
+      ),
+      backupReadPolicy('staff_photos'),
+    ],
+  )
+  .enableRLS();
+
+/** Global authority is explicitly provisioned by Supabase user UUID. */
+export const centralAdminGrants = appSchema
+  .table(
+    'central_admin_grants',
+    {
+      actorId: uuid('actor_id').primaryKey(),
+      grantedBy: uuid('granted_by').notNull(),
+      grantedAt: timestamp('granted_at', { withTimezone: true, mode: 'date' }).notNull(),
+      revokedAt: timestamp('revoked_at', { withTimezone: true, mode: 'date' }),
+    },
+    (table) => [
+      check('central_admin_grants_revocation_check', sql`${table.revokedAt} >= ${table.grantedAt}`),
+      backupReadPolicy('central_admin_grants'),
+    ],
+  )
+  .enableRLS();
+
+/** Global decision and grant history, writable through restricted routines. */
+export const centralAdminAuditEvents = appSchema
+  .table(
+    'central_admin_audit_events',
+    {
+      id: uuid('id').defaultRandom().primaryKey(),
+      actorId: uuid('actor_id').notNull(),
+      requestId: uuid('request_id').notNull(),
+      action: text('action').notNull(),
+      outcome: text('outcome').notNull(),
+      workspaceId: uuid('workspace_id'),
+      subjectActorId: uuid('subject_actor_id'),
+      createdAt: createdAt(),
+    },
+    (table) => [
+      check(
+        'central_admin_audit_action_check',
+        sql`${table.action} ~ '^[a-z]+([.][a-z]+){1,3}$' and length(${table.action}) <= 64`,
+      ),
+      check(
+        'central_admin_audit_outcome_check',
+        sql`${table.outcome} in ('allowed', 'grant_missing', 'grant_revoked', 'site_denied', 'unavailable', 'applied')`,
+      ),
+      check(
+        'central_admin_audit_scope_check',
+        sql`(${table.workspaceId} is null or ${table.outcome} = 'allowed')
+          and ((${table.subjectActorId} is not null) = (${table.outcome} = 'applied'))`,
+      ),
+      index('central_admin_audit_request_idx').on(table.requestId),
+      index('central_admin_audit_actor_created_idx').on(table.actorId, table.createdAt),
+      backupReadPolicy('central_admin_audit_events'),
+    ],
+  )
+  .enableRLS();
+
 /**
  * Global site registry ("Site" in the admin, `workspace` in code). The runtime
  * role has no grant on it: staff discover their sites through
@@ -597,7 +716,7 @@ export const leadTasks = appSchema
       check('lead_tasks_title_check', sql`char_length(${table.title}) between 1 and 200`),
       check(
         'lead_tasks_status_check',
-        sql`${table.status} in ('open', 'in_progress', 'done', 'cancelled')`,
+        sql`${table.status} in ('backlog', 'open', 'in_progress', 'in_review', 'done', 'cancelled')`,
       ),
       check(
         'lead_tasks_completion_check',
@@ -1662,7 +1781,7 @@ const billingPeriodList = sql.raw(
 
 /**
  * A site's plans, one order lead type each (`sim_order`, `internet`,
- * `mobility`): the built-in name, price (integer cents, CAD), billing period,
+ * `mobility`): the built-in name, price (integer cents, CAD or USD), billing period,
  * payment rule, active switch and required documents, plus the site's custom
  * plan properties in `custom_values` (`app.properties` with `object =
  * 'plan'`). An order keeps its own frozen copy of the plan in
@@ -1713,7 +1832,7 @@ export const plans = appSchema
       check('plans_lead_type_check', sql`${table.leadType} ~ '^[a-z0-9_]{1,64}$'`),
       check('plans_name_check', sql`length(btrim(${table.name})) between 1 and 120`),
       check('plans_price_minor_check', sql`${table.priceMinor} >= 0`),
-      check('plans_currency_check', sql`${table.currency} = 'CAD'`),
+      check('plans_currency_check', sql`${table.currency} in ('CAD', 'USD')`),
       check('plans_billing_period_check', sql`${table.billingPeriod} in (${billingPeriodList})`),
       check('plans_custom_values_check', sql`jsonb_typeof(${table.customValues}) = 'object'`),
       check(
@@ -1871,7 +1990,7 @@ export const jobApplications = appSchema
       check('job_applications_status_check', sql`${table.status} in ('draft', 'submitted')`),
       check(
         'job_applications_stage_check',
-        sql`${table.stage} in ('new', 'shortlisted', 'hired', 'rejected')`,
+        sql`${table.stage} in ('new', 'shortlisted', 'interview', 'no_show', 'hired', 'rejected')`,
       ),
       check(
         'job_applications_voice_note_check',
@@ -1993,6 +2112,7 @@ const automationStepKindList = quotedList([
   'assign_lead',
   'update_lead',
   'notify_staff',
+  'send_data',
   'if_else',
   'wait',
 ]);
@@ -2084,6 +2204,42 @@ export const siteCounters = appSchema
       check('site_counters_last_value_check', sql`${table.lastValue} >= 0`),
       tenantPolicy('site_counters_tenant_policy', table.workspaceId),
       backupReadPolicy('site_counters'),
+    ],
+  )
+  .enableRLS();
+
+/**
+ * A site's look inside the admin (Settings → Branding): its accent colour and
+ * logo, so staff see which site they are in. One row per site, absent until an
+ * owner saves it; a null colour is the admin's default blue. The logo is a
+ * small raster data URL the browser made (the admin's CSP shows no image from
+ * another host), never a link. Customer emails keep Settings → Email's own.
+ * Every member reads all of their sites' branding through
+ * `app.list_staff_workspace_branding()` (migration 0060).
+ */
+export const workspaceBranding = appSchema
+  .table(
+    'workspace_branding',
+    {
+      workspaceId: uuid('workspace_id')
+        .primaryKey()
+        .references(() => workspaces.id, { onDelete: 'cascade' }),
+      accentColor: text('accent_color'),
+      logoData: text('logo_data'),
+      updatedBy: uuid('updated_by').notNull(),
+      updatedAt: updatedAt(),
+    },
+    (table) => [
+      check(
+        'workspace_branding_accent_color_check',
+        sql`${table.accentColor} is null or ${table.accentColor} ~ '^#[0-9a-f]{6}$'`,
+      ),
+      check(
+        'workspace_branding_logo_data_check',
+        sql`${table.logoData} is null or (char_length(${table.logoData}) <= 100000 and ${table.logoData} ~ '^data:image/(png|jpeg|webp)\\u003bbase64,[A-Za-z0-9+/]+={0,2}$')`,
+      ),
+      tenantPolicy('workspace_branding_tenant_policy', table.workspaceId),
+      backupReadPolicy('workspace_branding'),
     ],
   )
   .enableRLS();
@@ -3153,6 +3309,138 @@ export const aiAttachments = appSchema
   .enableRLS();
 
 /**
+ * The apps a site's automations may send a lead's details to (the `send_data`
+ * step): an https address, how it is signed in to and the shape of the data.
+ * `sealed_secret` is the app's key sealed by the backend (AES-256-GCM, bound
+ * to this row; `crypto/cipher.ts`), never the key itself, and is emptied when
+ * the row is archived. `last_*` say how the latest send went, by code only:
+ * no lead, no answer of the app's.
+ */
+export const automationConnections = appSchema
+  .table(
+    'automation_connections',
+    {
+      id: uuid('id').defaultRandom().primaryKey(),
+      workspaceId: uuid('workspace_id')
+        .notNull()
+        .references(() => workspaces.id, { onDelete: 'cascade' }),
+      name: text('name').notNull(),
+      format: text('format').notNull(),
+      url: text('url').notNull(),
+      auth: text('auth').notNull(),
+      headerName: text('header_name'),
+      sealedSecret: text('sealed_secret'),
+      lastSentAt: timestamp('last_sent_at', { withTimezone: true, mode: 'date' }),
+      lastErrorCode: text('last_error_code'),
+      lastErrorAt: timestamp('last_error_at', { withTimezone: true, mode: 'date' }),
+      createdBy: uuid('created_by').notNull(),
+      updatedBy: uuid('updated_by').notNull(),
+      createdAt: createdAt(),
+      updatedAt: updatedAt(),
+      archivedAt: timestamp('archived_at', { withTimezone: true, mode: 'date' }),
+    },
+    (table) => [
+      index('automation_connections_workspace_idx').on(table.workspaceId),
+      check('automation_connections_name_check', sql`char_length(${table.name}) between 1 and 80`),
+      check(
+        'automation_connections_format_check',
+        sql`${table.format} in ('json', 'claude_routine')`,
+      ),
+      check(
+        'automation_connections_url_check',
+        sql`char_length(${table.url}) <= 2000 and ${table.url} ~ '^https://'`,
+      ),
+      check(
+        'automation_connections_auth_check',
+        sql`${table.auth} in ('none', 'bearer', 'header')`,
+      ),
+      check(
+        'automation_connections_header_name_check',
+        sql`(${table.auth} = 'header') = (${table.headerName} is not null) and (${table.headerName} is null or ${table.headerName} ~ '^[A-Za-z0-9-]{1,64}$')`,
+      ),
+      check(
+        'automation_connections_sealed_secret_check',
+        sql`(${table.sealedSecret} is not null) = (${table.auth} <> 'none' and ${table.archivedAt} is null) and (${table.sealedSecret} is null or char_length(${table.sealedSecret}) <= 4000)`,
+      ),
+      check(
+        'automation_connections_last_error_check',
+        sql`(${table.lastErrorCode} is null) = (${table.lastErrorAt} is null) and (${table.lastErrorCode} is null or ${table.lastErrorCode} ~ '^[a-z0-9_]{1,64}$')`,
+      ),
+      tenantPolicy('automation_connections_tenant_policy', table.workspaceId),
+      backupReadPolicy('automation_connections'),
+    ],
+  )
+  .enableRLS();
+
+/**
+ * What a connected app is told about the site's leads (migrations 0076 and
+ * 0077): the events of `APP_EVENTS` (packages/contracts/src/connected-apps.ts)
+ * one connection subscribed to. No row, or an empty list, is told nothing.
+ */
+export const appSubscriptions = appSchema
+  .table(
+    'app_subscriptions',
+    {
+      connectionId: uuid('connection_id')
+        .primaryKey()
+        .references(() => automationConnections.id, { onDelete: 'cascade' }),
+      workspaceId: uuid('workspace_id')
+        .notNull()
+        .references(() => workspaces.id, { onDelete: 'cascade' }),
+      events: text('events').array().notNull(),
+      updatedBy: uuid('updated_by').notNull(),
+      updatedAt: updatedAt(),
+    },
+    (table) => [
+      index('app_subscriptions_workspace_idx').on(table.workspaceId),
+      check(
+        'app_subscriptions_events_check',
+        sql`${table.events} <@ array['lead.created', 'lead.status_changed', 'lead.updated', 'lead.replied', 'lead.unsubscribed']::text[]`,
+      ),
+      tenantPolicy('app_subscriptions_tenant_policy', table.workspaceId),
+      backupReadPolicy('app_subscriptions'),
+    ],
+  )
+  .enableRLS();
+
+/**
+ * The keys other apps work a site's leads with (`/api/v1/apps`). Only the
+ * SHA-256 of a key is kept. A key's row id is the actor of everything done
+ * with it, so a row is revoked, never deleted.
+ */
+export const appKeys = appSchema
+  .table(
+    'app_keys',
+    {
+      id: uuid('id').defaultRandom().primaryKey(),
+      workspaceId: uuid('workspace_id')
+        .notNull()
+        .references(() => workspaces.id, { onDelete: 'cascade' }),
+      name: text('name').notNull(),
+      secretHash: text('secret_hash').notNull(),
+      permissions: text('permissions').array().notNull(),
+      lastUsedAt: timestamp('last_used_at', { withTimezone: true, mode: 'date' }),
+      createdBy: uuid('created_by').notNull(),
+      createdAt: createdAt(),
+      revokedAt: timestamp('revoked_at', { withTimezone: true, mode: 'date' }),
+    },
+    (table) => [
+      // A key resolves to one site before any tenant context exists.
+      unique('app_keys_secret_hash_unique').on(table.secretHash),
+      index('app_keys_workspace_idx').on(table.workspaceId),
+      check('app_keys_name_check', sql`char_length(${table.name}) between 1 and 80`),
+      check('app_keys_secret_hash_check', sql`${table.secretHash} ~ '^[0-9a-f]{64}$'`),
+      check(
+        'app_keys_permissions_check',
+        sql`cardinality(${table.permissions}) > 0 and ${table.permissions} <@ array['leads:read', 'leads:write', 'notes:write', 'tasks:write', 'emails:send']::text[]`,
+      ),
+      tenantPolicy('app_keys_tenant_policy', table.workspaceId),
+      backupReadPolicy('app_keys'),
+    ],
+  )
+  .enableRLS();
+
+/**
  * The Ask AI models a site's owner allows (Settings → AI models, migration
  * 0040): up to 8 Gateway model ids, each with the catalogue's name as its
  * label when it was saved, and the one that serves a turn nobody chose a
@@ -3196,6 +3484,7 @@ export const schema = {
   aiMessages,
   aiAttachments,
   aiModelSettings,
+  automationConnections,
   workspaces,
   memberships,
   roles,
@@ -3212,6 +3501,11 @@ export const schema = {
   serviceCredentials,
   rateLimitBuckets,
   auditEvents,
+  centralReportSettings,
+  staffSignIns,
+  staffPhotos,
+  centralAdminGrants,
+  centralAdminAuditEvents,
   files,
   leadIdentities,
   fileRevisions,

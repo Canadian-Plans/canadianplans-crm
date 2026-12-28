@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 
+import { sql } from 'drizzle-orm';
+import { PgDialect } from 'drizzle-orm/pg-core';
 import postgres from 'postgres';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { codePropertyCatalog, type CustomerEmailJobPayload } from '@canadian-plans/contracts';
@@ -28,7 +30,8 @@ const GONE_SITE = '18000000-0000-4000-8000-000000008302'; // flows naming what i
 const BROKEN_SITE = '18000000-0000-4000-8000-000000008303'; // a template that will not render
 const RACE_SITE = '18000000-0000-4000-8000-000000008304'; // activation and switching mid-move
 const SUBMIT_SITE = '18000000-0000-4000-8000-000000008305'; // submissions and the conversion
-const SITES = [SITE, GONE_SITE, BROKEN_SITE, RACE_SITE, SUBMIT_SITE];
+const CHANGE_SITE = '18000000-0000-4000-8000-000000008399';
+const SITES = [SITE, GONE_SITE, BROKEN_SITE, RACE_SITE, SUBMIT_SITE, CHANGE_SITE];
 const STAFF = '28000000-0000-4000-8000-000000008301';
 const CREDENTIAL = '28000000-0000-4000-8000-000000008302';
 const PLAN = '48000000-0000-4000-8000-000000008305';
@@ -167,7 +170,7 @@ databaseTest('the flow engine', () => {
     for (const [index, id] of SITES.entries()) {
       await admin`
         insert into app.workspaces (id, slug, name)
-        values (${id}, ${`automation-engine-830${index + 1}`}, ${`Engine Site ${index + 1}`})
+        values (${id}, ${`automation-engine-${id.slice(-4)}`}, ${`Engine Site ${index + 1}`})
       `;
       await admin`
         insert into app.memberships (workspace_id, user_id, membership_type, status)
@@ -203,6 +206,38 @@ databaseTest('the flow engine', () => {
   afterAll(async () => {
     await database?.close();
     await admin?.end();
+  });
+
+  it('runs once per matching status change and never for initial entry, no-op or other origins', async () => {
+    const key = flowKey('8399', 1);
+    await insertActiveFlow(admin, {
+      workspaceId: CHANGE_SITE,
+      key,
+      name: 'Pending to on hold',
+      enabled: true,
+      definition: flow({ ...entered('on_hold'), fromStage: 'pending' }, [
+        send('s_mail0001', 'information_needed'),
+      ]),
+      actorId: STAFF,
+    });
+    const id = await insertLead({ workspaceId: CHANGE_SITE, stage: 'pending' });
+    await fire(CHANGE_SITE, [stageEvent(id, 'on_hold', randomUUID())]);
+    expect(await runs(id)).toHaveLength(0);
+    const first = await move(CHANGE_SITE, id, 'on_hold');
+    if (first.status !== 'updated') throw new Error(first.status);
+    const occurrence = first.activities.find((a) => a.kind === 'status_change')?.id;
+    if (!occurrence) throw new Error('no change');
+    await fire(CHANGE_SITE, [
+      { ...stageEvent(id, 'on_hold', occurrence), previousStage: 'pending' },
+    ]);
+    await move(CHANGE_SITE, id, 'on_hold');
+    await move(CHANGE_SITE, id, 'verified');
+    await move(CHANGE_SITE, id, 'on_hold');
+    expect(await jobs(id)).toHaveLength(1);
+    await move(CHANGE_SITE, id, 'pending');
+    await move(CHANGE_SITE, id, 'on_hold');
+    expect(await jobs(id)).toHaveLength(2);
+    expect(await runs(id)).toHaveLength(2);
   });
 
   it('a built-in and a custom flow on one move send two mails, once', async () => {
@@ -617,6 +652,99 @@ databaseTest('the flow engine', () => {
     expect(await runs(created.lead.id)).toMatchObject([
       { automationKey: key, occurrence: 'submitted:stage', status: 'completed' },
     ]);
+  });
+
+  it('with background work a submit answers before its flows run, and they still run once', async () => {
+    const key = flowKey('8305', 4);
+    await insertActiveFlow(admin, {
+      workspaceId: SUBMIT_SITE,
+      key,
+      name: 'New mobility lead',
+      enabled: true,
+      definition: flow({ kind: 'lead_submitted', leadTypes: ['mobility'], when: null }, [
+        send('s_new', 'order_received'),
+      ]),
+      actorId: STAFF,
+    });
+    const held: (() => Promise<void>)[] = [];
+    const store = new DatabaseLeadStore(database, environment, {
+      run: (work) => held.push(work),
+      drain: async () => {},
+    });
+    const created = await store.createLead({
+      workspaceId: SUBMIT_SITE,
+      actorId: CREDENTIAL,
+      requestId: randomUUID(),
+      leadType: 'mobility',
+      consentVersion: 'ci',
+      contact: { fullName: 'Ada Lin', email: 'engine-background@example.test' },
+      submit: true,
+    });
+    // Answered, with the run durable in the database for the tick, and no mail yet.
+    expect(created.lead.status).toBe('submitted');
+    expect(await runs(created.lead.id)).toMatchObject([{ automationKey: key, status: 'waiting' }]);
+    expect(await jobs(created.lead.id)).toHaveLength(0);
+
+    expect(held).toHaveLength(1);
+    await held[0]?.();
+    expect(await runs(created.lead.id)).toMatchObject([
+      { automationKey: key, status: 'completed' },
+    ]);
+    expect(await jobs(created.lead.id)).toHaveLength(1);
+  });
+
+  it('a submit reads the live flows once and opens a savepoint only for a flow it triggers', async () => {
+    const key = flowKey('8305', 5);
+    await insertActiveFlow(admin, {
+      workspaceId: SUBMIT_SITE,
+      key,
+      name: 'New tourist lead',
+      enabled: true,
+      definition: flow({ kind: 'lead_submitted', leadTypes: ['mobility'], when: null }, [
+        send('s_new', 'order_received'),
+      ]),
+      actorId: STAFF,
+    });
+    const dialect = new PgDialect();
+    let savepoints = 0;
+    let flowReads = 0;
+    const counted: Pick<DatabaseClient, 'withTenantTx'> = {
+      withTenantTx: (context, run) =>
+        database.withTenantTx(context, async (tx) => {
+          const transaction = vi.spyOn(tx, 'transaction');
+          const execute = vi.spyOn(tx, 'execute');
+          const value = await run(tx);
+          savepoints += transaction.mock.calls.length;
+          flowReads += execute.mock.calls.filter(([query]) =>
+            dialect.sqlToQuery(sql`${query}`).sql.includes('join app.automation_versions'),
+          ).length;
+          return value;
+        }),
+    };
+    const store = new DatabaseLeadStore(counted, environment, {
+      run: () => {},
+      drain: async () => {},
+    });
+    const created = await store.createLead({
+      workspaceId: SUBMIT_SITE,
+      actorId: CREDENTIAL,
+      requestId: randomUUID(),
+      leadType: 'mobility',
+      consentVersion: 'ci',
+      contact: { fullName: 'Ada Lin', email: 'engine-trips@example.test' },
+      submit: true,
+    });
+    // Five flows are live here (the tests above) and two events fire: only the
+    // two mobility flows' own event reaches the database.
+    const started = await runs(created.lead.id);
+    expect(started.map((run) => run.status)).toEqual(['waiting', 'waiting']);
+    expect(started.map((run) => run.automationKey)).toContain(key);
+    expect({ savepoints, flowReads }).toEqual({ savepoints: 2, flowReads: 1 });
+    const [counts] = await admin<{ runCount: number; ran: boolean }[]>`
+      select run_count::int as "runCount", last_run_at is not null as ran
+      from app.automations where workspace_id = ${SUBMIT_SITE} and key = ${key}
+    `;
+    expect(counts).toEqual({ runCount: 1, ran: true });
   });
 
   it('after the conversion, replaying an occurrence the old code mailed queues nothing', async () => {

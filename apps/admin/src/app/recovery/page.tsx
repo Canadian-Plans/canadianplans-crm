@@ -14,6 +14,7 @@ import {
 } from '@canadian-plans/ui';
 
 import { getStaffAuth, isStaffAuthConfigured } from '../../lib/supabase-auth';
+import { SecondStep } from '../../components/second-step';
 import { AuthFrame } from '../../components/auth-frame';
 
 const PASSWORD_MAX_BYTES = 72;
@@ -34,13 +35,19 @@ export default function RecoveryPage() {
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string>();
+  // Supabase changes the password of someone with an authenticator only after its code.
+  const [codeNeeded, setCodeNeeded] = useState(false);
 
   useEffect(() => {
     setUpdateMode(new URLSearchParams(window.location.search).get('mode') === 'update');
   }, []);
 
-  async function submit(event: FormEvent<HTMLFormElement>) {
+  function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    void send();
+  }
+
+  async function send() {
     if (!configured || busy) return;
     setBusy(true);
     const auth = getStaffAuth();
@@ -52,6 +59,10 @@ export default function RecoveryPage() {
           return;
         }
         const result = await auth.updateUser({ password });
+        if (result.error?.code === 'insufficient_aal') {
+          setCodeNeeded(true);
+          return;
+        }
         if (result.error) {
           setMessage(updateFailure(result.error.code));
           return;
@@ -86,7 +97,15 @@ export default function RecoveryPage() {
           </CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-5">
-          <form onSubmit={submit} className="flex flex-col gap-4">
+          {codeNeeded ? (
+            <SecondStep
+              onVerified={async () => {
+                setCodeNeeded(false);
+                await send();
+              }}
+            />
+          ) : null}
+          <form onSubmit={submit} className="flex flex-col gap-4" hidden={codeNeeded}>
             {updateMode ? (
               <div className="flex flex-col gap-2">
                 <Label htmlFor="new-password">New password</Label>

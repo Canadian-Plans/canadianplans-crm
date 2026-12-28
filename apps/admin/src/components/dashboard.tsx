@@ -4,9 +4,6 @@ import Link from 'next/link';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { useMemo, useState, type ReactNode } from 'react';
 import {
-  ANALYTICS_LOST_STAGES,
-  analyticsFunnel,
-  leadStageLabel,
   leadTypeLabel,
   type AnalyticsCompared,
   type AnalyticsResponse,
@@ -21,15 +18,14 @@ import {
   DialogDescription,
   DialogHeader,
   DialogTitle,
-  EmptyState,
 } from '@canadian-plans/ui';
 import {
   ArrowDownIcon,
+  ArrowUpRightIcon,
   ArrowUpIcon,
   BellRingIcon,
   ChartLineIcon,
   CircleCheckIcon,
-  CoinsIcon,
   InboxIcon,
   PercentIcon,
   WalletIcon,
@@ -51,6 +47,7 @@ import { useResource } from '../lib/use-resource';
 import {
   analyticsQueryOf,
   dashboardSearch,
+  hasFilters,
   leadsHref,
   parseDashboardState,
   type DashboardState,
@@ -59,66 +56,38 @@ import {
   BarList,
   ChartCard,
   Donut,
-  Funnel,
-  MoneyBars,
-  StatusBars,
   TrendChart,
   bucketLabel,
-  moneyFormat,
+  color,
   numberFormat,
   percentFormat,
 } from './analytics/charts';
-import { FieldFilters } from './analytics/field-filters';
+import { EmptyState } from './affect/empty-state-clean';
 import { FilterBar } from './analytics/filter-bar';
+import {
+  ArrivalsHeatmap,
+  CityTiles,
+  LeadFlow,
+  OpenAgeColumns,
+  SplitBar,
+  WinRateDots,
+} from './analytics/insight-charts';
+import { arrivalsOf, outcomesOf, winRatesOf } from './analytics/insight-layout';
 import { usePropertyModel } from './properties/use-property-model';
 import { DashboardFiltersSkeleton, LoadingSkeleton } from './crm/loading-skeleton';
 import { leadDisplayName } from './leads/lead-display';
 import { SourceReport } from './reports/source-report';
 import { useStaffSession } from './staff-session-provider';
+import './analytics/insights.css';
 
 /** As many follow-ups as the card lists before "Open the follow-ups in Leads". */
 const SHOWN = 6;
 
-const STATUS_LABELS: Record<string, string> = {
-  not_needed: 'Not needed',
-  pending: 'Pending',
-  paid: 'Paid',
-  not_yet: 'Not yet',
-  invoiced: 'Invoiced',
-  received: 'Received',
-  clawback: 'Clawback',
-  '(not set)': 'Not set',
-};
+/** Plans the donut names before it folds the rest into "Other plans". */
+const DONUT_PLANS = 4;
 
-const statusLabel = (key: string) =>
-  STATUS_LABELS[key] ?? key.charAt(0).toUpperCase() + key.slice(1).replaceAll('_', ' ');
-
-/** Closing stages that are not a sale, per type: the lost stages plus internet's other outcomes. */
-const NOT_SOLD_STAGES: Readonly<Record<string, readonly string[]>> = {
-  ...ANALYTICS_LOST_STAGES,
-  internet: ['lost', 'non_serviceable_address', 'existing_shaw', 'old_due'],
-};
-
-const TIME_TO_WIN_LABELS: Readonly<Record<string, string>> = {
-  same_day: 'Same day',
-  '1_3': '1–3 days',
-  '4_7': '4–7 days',
-  '8_14': '8–14 days',
-  '15_30': '15–30 days',
-  over_30: 'Over 30 days',
-};
-
-const sourceName = (key: string) => (key === '(none)' ? 'No UTM source' : key);
-
-function percentText(part: number, whole: number): string {
-  return whole === 0 ? '0%' : `${Math.round((part / whole) * 100)}%`;
-}
-
-function daysText(days: number | null): string {
-  if (days === null) return '—';
-  if (days < 1) return 'same day';
-  return `${days} day${days === 1 ? '' : 's'}`;
-}
+/** Days after which an open lead counts as waiting too long in the card's headline. */
+const LONG_WAIT_KEYS: readonly string[] = ['7_13', '14_29', 'over_30'];
 
 function hoursText(hours: number | null): string {
   if (hours === null) return '—';
@@ -127,7 +96,7 @@ function hoursText(hours: number | null): string {
   return `${Math.round((hours / 24) * 10) / 10} days`;
 }
 
-/** Sources and partners the dashboard card lists; the full table has the rest. */
+/** Sources the dashboard card lists; the full table has the rest. */
 const DASHBOARD_TOP_SOURCES = 4;
 
 /**
@@ -147,7 +116,9 @@ export function Dashboard({ workspaceSlug }: { workspaceSlug: string }) {
 
   const loadSummary = useMemo(
     () =>
-      accessToken && workspaceId ? () => getLeadsSummary(accessToken, workspaceId) : undefined,
+      accessToken && workspaceId
+        ? () => getLeadsSummary(accessToken, workspaceId, { usedProperties: '1' })
+        : undefined,
     [accessToken, workspaceId],
   );
   const summary = useResource(loadSummary);
@@ -183,18 +154,41 @@ export function Dashboard({ workspaceSlug }: { workspaceSlug: string }) {
     .split(/\s+/)[0];
 
   const query = useMemo(() => analyticsQueryOf(state, leadType), [state, leadType]);
+  // Only a specific or default type needs the catalogue to resolve its fallback.
+  // Keep this boolean stable when the summary arrives on the all-types view.
+  const typeReady = state.type === 'all' || summary.data !== undefined;
+  // What the filters offer comes from the same period without them: picking one
+  // source must not take the others off the list. Asked for only while one is on.
+  const filtered = hasFilters(state);
+  const { from, to } = state;
+  const loadChoices = useMemo(
+    () =>
+      accessToken && workspaceId && typeReady && filtered
+        ? () =>
+            getAnalytics(accessToken, workspaceId, {
+              from,
+              to,
+              compare: 'none',
+              group: 'month',
+              ...(leadType ? { leadType } : {}),
+            })
+        : undefined,
+    [accessToken, workspaceId, typeReady, filtered, from, to, leadType],
+  );
+  const choices = useResource(loadChoices).data;
   const loadAnalytics = useMemo(
     () =>
-      accessToken && workspaceId && summary.data
+      accessToken && workspaceId && typeReady
         ? () => getAnalytics(accessToken, workspaceId, query)
         : undefined,
-    [accessToken, workspaceId, summary.data, query],
+    [accessToken, workspaceId, typeReady, query],
   );
   const analytics = useResource(loadAnalytics);
   // Loaded here, not in the card: the card is drawn inside the skeleton and
   // then in the page, and must not ask again when it moves.
   const followUps = useFollowUpsDue(workspaceSlug);
   const data = analytics.data;
+  const offered = filtered ? choices : data;
 
   const update = (next: DashboardState) =>
     router.replace(`${pathname}${dashboardSearch(next)}`, { scroll: false });
@@ -216,13 +210,20 @@ export function Dashboard({ workspaceSlug }: { workspaceSlug: string }) {
   }
 
   return (
-    <div className="crm-dashboard flex flex-col gap-6">
-      <header className="flex flex-col gap-3">
-        <h2 className="text-xl font-semibold tracking-tight">
-          {firstName ? `Welcome back, ${firstName}!` : 'Welcome back!'}
-        </h2>
-        <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3">
-          <p className="min-w-0 flex-1 basis-64 text-sm text-muted-foreground">
+    <div className="crm-dashboard @container/dashboard flex flex-col gap-6">
+      <header
+        className={cn(
+          'grid min-w-0 items-center gap-4',
+          types.length > 2
+            ? '@[100rem]/dashboard:grid-cols-[minmax(0,1fr)_78rem]'
+            : '@[72rem]/dashboard:grid-cols-[minmax(0,1fr)_54rem]',
+        )}
+      >
+        <div className="flex min-w-0 flex-col gap-1">
+          <h2 className="text-2xl font-semibold tracking-tight">
+            {firstName ? `Welcome back, ${firstName}!` : 'Welcome back!'}
+          </h2>
+          <p className="text-sm text-muted-foreground">
             {followUps.data ? (
               <>
                 You have{' '}
@@ -236,43 +237,51 @@ export function Dashboard({ workspaceSlug }: { workspaceSlug: string }) {
               'Track leads, orders, and follow-ups.'
             )}
           </p>
-          <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-2">
-            <FilterBar
-              state={state}
-              leadType={leadType}
-              onChange={update}
-              options={{
-                types,
-                sources: (data?.sources ?? [])
-                  .map((entry) => entry.key)
-                  .filter((key) => key !== '(none)'),
-                partners: data?.partners ?? [],
-                members: members.map((member) => ({
-                  actorId: member.actorId,
-                  name: member.isSelf ? 'You' : memberName(member),
-                })),
-                plans: plans
-                  .filter((plan) => leadType === undefined || plan.leadType === leadType)
-                  .map((plan) => ({ id: plan.id, name: plan.name })),
-              }}
-            />
-            <FieldFilters
-              catalog={properties.catalog}
-              leadType={leadType}
-              filters={state.where ?? []}
-              onChange={(where) =>
-                update({ ...state, where: where.length > 0 ? where : undefined })
-              }
-            />
-          </div>
         </div>
+        <FilterBar
+          state={state}
+          leadType={leadType}
+          onChange={update}
+          catalog={properties.catalog}
+          summaryTypes={summary.data?.types}
+          options={{
+            types,
+            sources: (offered?.sources ?? [])
+              .map((entry) => entry.key)
+              .filter((key) => key !== '(none)'),
+            partners: (offered ?? data)?.partners ?? [],
+            members: members.map((member) => ({
+              actorId: member.actorId,
+              name: member.isSelf ? 'You' : memberName(member),
+            })),
+            plans: plans
+              .filter((plan) => leadType === undefined || plan.leadType === leadType)
+              .map((plan) => ({ id: plan.id, name: plan.name })),
+            // Nothing assigned, or no payment recorded: the filter could only empty the page.
+            assignees: (offered?.team ?? []).some((entry) => entry.actorId !== null),
+            payments: hasRecorded(offered?.statuses.payment ?? []),
+          }}
+        />
       </header>
 
       {summary.error || analytics.error ? (
-        <p role="alert" className="text-sm text-muted-foreground">
+        <div
+          role="alert"
+          className="crm-insight-surface flex flex-wrap items-center justify-between gap-3 p-4 text-sm"
+        >
           {describeError(summary.error ? summary.failure : analytics.failure, 'load the dashboard')}
-        </p>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => void (summary.error ? summary.reload() : analytics.reload())}
+          >
+            Try again
+          </Button>
+        </div>
       ) : null}
+
+      {/* What to do today leads the page; the period's figures follow. */}
+      <FollowUpsDue workspaceSlug={workspaceSlug} due={followUps} />
 
       {data ? (
         <div
@@ -288,14 +297,8 @@ export function Dashboard({ workspaceSlug }: { workspaceSlug: string }) {
             workspaceSlug={workspaceSlug}
             compare={compareWords(state.compare)}
           />
-          <Charts data={data} leadType={leadType} workspaceSlug={workspaceSlug} members={members}>
-            <FollowUpsDue workspaceSlug={workspaceSlug} due={followUps} />
-          </Charts>
-          <OperationalKpis
-            data={data}
-            workspaceSlug={workspaceSlug}
-            compare={compareWords(state.compare)}
-          />
+          <Charts data={data} leadType={leadType} workspaceSlug={workspaceSlug} members={members} />
+          <OperationalKpis data={data} compare={compareWords(state.compare)} />
         </div>
       ) : null}
     </div>
@@ -377,19 +380,22 @@ function Kpi({
 }) {
   const body = (
     <>
-      <h2
-        className="flex items-center gap-2 text-sm font-normal text-muted-foreground"
-        title={hint}
-      >
-        <Icon className="size-4 shrink-0" aria-hidden="true" />
+      <div className="flex items-center justify-between gap-2">
+        <span className="crm-insight-metric-icon">
+          <Icon aria-hidden="true" />
+        </span>
+        {href ? (
+          <ArrowUpRightIcon className="size-3.5 text-muted-foreground" aria-hidden="true" />
+        ) : null}
+      </div>
+      <h2 className="text-[13px] font-medium text-muted-foreground" title={hint}>
         {label}
       </h2>
-      {/* What the number counts: on hover, and read out, without a line under every tile. */}
       {hint ? <p className="sr-only">{hint}</p> : null}
       <p
         className={cn(
-          'font-semibold tracking-tight tabular-nums sm:text-3xl',
-          compact ? 'text-xl' : 'text-2xl',
+          'leading-none font-semibold tracking-tight tabular-nums sm:text-3xl',
+          compact ? 'text-2xl' : 'text-3xl',
         )}
       >
         {value}
@@ -397,21 +403,19 @@ function Kpi({
       {children}
     </>
   );
-  return (
-    <div
-      className={cn('crm-stat flex min-w-0 flex-col gap-2 py-3', compact ? 'px-3 sm:px-5' : 'px-5')}
-    >
-      {href ? (
-        <Link
-          href={href}
-          className="-m-2 flex flex-col gap-2 rounded-lg p-2 transition-colors hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring"
-        >
-          {body}
-        </Link>
-      ) : (
-        body
+  const className = 'crm-stat crm-insight-surface crm-insight-metric';
+  return href ? (
+    <Link
+      href={href}
+      className={cn(
+        className,
+        'transition-colors hover:border-primary/50 focus-visible:ring-2 focus-visible:ring-ring',
       )}
-    </div>
+    >
+      {body}
+    </Link>
+  ) : (
+    <div className={className}>{body}</div>
   );
 }
 
@@ -442,7 +446,7 @@ function Kpis({
 
   return (
     <section aria-label="Key figures" className="flex flex-col gap-4">
-      <div className="crm-kpi-strip crm-kpi-strip-compact grid grid-cols-2 rounded-xl border bg-card lg:grid-cols-4">
+      <div data-slot="key-figures-grid" className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <Kpi
           compact
           label={leadType === 'sim_order' ? 'New orders' : 'New leads'}
@@ -495,96 +499,25 @@ function Kpis({
   );
 }
 
-function OperationalKpis({
-  data,
-  workspaceSlug,
-  compare,
-}: {
-  data: AnalyticsResponse;
-  workspaceSlug: string;
-  compare: CompareWords;
-}) {
-  const { kpis, commission } = data;
-  const received = data.statuses.commission.find((entry) => entry.key === 'received')?.total ?? 0;
-  const outstanding = data.statuses.commission
-    .filter((entry) => !['received', 'clawback', '(not set)'].includes(entry.key))
-    .reduce((sum, entry) => sum + entry.total, 0);
+function OperationalKpis({ data, compare }: { data: AnalyticsResponse; compare: CompareWords }) {
+  const { kpis } = data;
   // Money figures appear once the site records them: a card of zeros says nothing.
   const showPaid = kpis.paid.current > 0 || hasRecorded(data.statuses.payment);
-  const showCarrier = hasRecorded(data.statuses.commission);
 
-  if (!showPaid && !showCarrier && !commission) return null;
+  if (!showPaid) return null;
 
   return (
     <section aria-label="Additional figures" className="flex flex-col gap-4">
-      {showPaid || showCarrier ? (
-        <div className="crm-kpi-strip crm-kpi-strip-secondary grid rounded-xl border bg-card sm:grid-cols-3">
-          {showPaid ? (
-            <Kpi
-              icon={WalletIcon}
-              label="Paid"
-              value={numberFormat.format(kpis.paid.current)}
-              hint="Created in the period and marked paid"
-            >
-              <Delta value={kpis.paid} compare={compare} />
-            </Kpi>
-          ) : null}
-          {showCarrier ? (
-            <Kpi
-              icon={CoinsIcon}
-              label="Carrier commission"
-              value={`${numberFormat.format(received)} received`}
-              hint={`${numberFormat.format(outstanding)} outstanding, orders created in the period`}
-            />
-          ) : null}
-        </div>
-      ) : null}
-
-      {commission ? (
-        commission.anyPlanHasCommission ? (
-          <div
-            aria-label="Commission (owner only)"
-            role="group"
-            className="crm-kpi-strip crm-kpi-strip-secondary grid rounded-xl border bg-card sm:grid-cols-3"
-          >
-            <Kpi
-              icon={CoinsIcon}
-              label="Commission earned"
-              value={moneyFormat.format(commission.earnedMinor.current / 100)}
-              hint="On leads won in the period (won date: first move to a won stage, else created)"
-            >
-              <Delta
-                value={commission.earnedMinor}
-                compare={compare}
-                format={(minor) => moneyFormat.format(minor / 100)}
-              />
-            </Kpi>
-            <Kpi
-              icon={CoinsIcon}
-              label="Expected commission"
-              value={moneyFormat.format(commission.expectedMinor / 100)}
-              hint="Open leads created in the period"
-            />
-            <Kpi
-              icon={CoinsIcon}
-              label="Won without a commission"
-              value={numberFormat.format(commission.wonWithoutCommission)}
-              hint="No plan matched, or its plan has none"
-            />
-          </div>
-        ) : (
-          <p className="px-1 text-xs text-muted-foreground">
-            Commission figures appear here once a plan has a commission.{' '}
-            <Link
-              href={`/w/${workspaceSlug}/settings/plans`}
-              className="text-primary underline underline-offset-2"
-            >
-              Set commission on plans in Settings → Plans
-            </Link>
-            .
-          </p>
-        )
-      ) : null}
+      <div className="grid gap-3 sm:grid-cols-3">
+        <Kpi
+          icon={WalletIcon}
+          label="Paid"
+          value={numberFormat.format(kpis.paid.current)}
+          hint="Created in the period and marked paid"
+        >
+          <Delta value={kpis.paid} compare={compare} />
+        </Kpi>
+      </div>
     </section>
   );
 }
@@ -594,31 +527,13 @@ function Charts({
   leadType,
   workspaceSlug,
   members,
-  children,
 }: {
   data: AnalyticsResponse;
   leadType: string | undefined;
   workspaceSlug: string;
   members: readonly Parameters<typeof memberName>[0][];
-  children: ReactNode;
 }) {
   const comparing = data.comparison !== null;
-  const notSold = data.stages
-    .filter(
-      (entry) => entry.total > 0 && (NOT_SOLD_STAGES[entry.leadType] ?? []).includes(entry.stage),
-    )
-    .sort((a, b) => b.total - a.total)
-    .map((entry) => ({
-      key: `${entry.leadType}:${entry.stage}`,
-      label: leadStageLabel(entry.leadType, entry.stage),
-      total: entry.total,
-    }));
-  const steps = leadType
-    ? analyticsFunnel(
-        leadType,
-        data.stages.filter((entry) => entry.leadType === leadType),
-      )
-    : [];
   const nameOf = (actorId: string | null) => {
     if (actorId === null) return 'Unassigned';
     const member = members.find((entry) => entry.actorId === actorId);
@@ -636,20 +551,36 @@ function Charts({
             total: entry.total,
           }))
         : [];
+  const outcomes = outcomesOf(data.stages);
+  const arrivals = arrivalsOf(data.arrivals);
+  const rates = winRatesOf(data.sourceSales);
+  const open = data.openAge.reduce((sum, entry) => sum + entry.total, 0);
+  const waiting = data.openAge
+    .filter((entry) => LONG_WAIT_KEYS.includes(entry.key))
+    .reduce((sum, entry) => sum + entry.total, 0);
+  // Until staff work the site's leads here there is no first reply to measure,
+  // only imported history: "nobody replied" would be false.
+  const { firstResponse } = data;
+  const answered = firstResponse.leads - firstResponse.never;
+  const showResponse = answered > 0 && answered >= firstResponse.leads / 4;
   const trendTotal = data.trend.reduce((sum, entry) => sum + entry.current, 0);
-  // A card whose only content is "No plan matched" or "Not set" is left out until
-  // the site records the thing it charts.
-  const showMix = data.mix.plans.some((entry) => entry.planId !== null) || mix.length > 1;
-  const showStatus = hasRecorded(data.statuses.payment) || hasRecorded(data.statuses.commission);
-  const showCommissionTrend = Boolean(
-    data.commissionTrend && data.commission?.anyPlanHasCommission,
-  );
-  // Team fills the row when it would sit alone on it.
-  const teamAlone = (Number(showMix) + Number(showStatus) + Number(showCommissionTrend)) % 2 === 0;
+  // A card whose only content is "No plan matched" is left out until the site
+  // records the thing it charts.
+  const known = data.mix.plans.filter((entry) => entry.planId !== null);
+  const unmatched = data.mix.plans.find((entry) => entry.planId === null);
+  const others = known.slice(DONUT_PLANS).reduce((sum, entry) => sum + entry.total, 0);
+  const plans = [
+    ...known.slice(0, DONUT_PLANS).map((entry) => ({ label: entry.name, total: entry.total })),
+    ...(others > 0 ? [{ label: 'Other plans', total: others, color: 'var(--chart-5)' }] : []),
+    ...(known.length > 0 && unmatched
+      ? [{ label: unmatched.name, total: unmatched.total, color: 'var(--border)' }]
+      : []),
+  ];
+  const showTeam = data.team.some((entry) => entry.actorId !== null);
 
   return (
     <div className="grid gap-6">
-      <div className="grid gap-6 xl:grid-cols-[minmax(0,1.9fr)_minmax(0,1fr)]">
+      <div className="grid gap-4 lg:grid-cols-[minmax(0,1.8fr)_minmax(0,1fr)]">
         <ChartCard
           id="chart-trend"
           title="New leads over time"
@@ -659,7 +590,8 @@ function Charts({
               <EmptyState
                 icon={<ChartLineIcon />}
                 title="No new leads in this period"
-                description="Try a longer period to see the trend."
+                text="Try a longer period to see the trend."
+                bare
               />
             ) : undefined
           }
@@ -678,7 +610,7 @@ function Charts({
             </p>
             <div className="flex flex-wrap gap-4 text-xs text-muted-foreground">
               <span className="flex items-center gap-2">
-                <span className="size-2 rounded-full bg-foreground" />
+                <span className="size-2 rounded-full bg-[var(--chart-1)]" />
                 This period
               </span>
               {comparing ? (
@@ -695,353 +627,167 @@ function Charts({
         <ChartCard
           id="chart-sources"
           drawingIsAccessible
-          title="Sources and partners"
-          description="Top sources and partners in the period."
+          title="Sources"
+          description="Top sources in the period."
           action={<SourcesFullTable workspaceSlug={workspaceSlug} />}
-          empty={
-            data.sources.length === 0 && data.partners.length === 0
-              ? 'No leads in this period.'
-              : undefined
-          }
+          empty={data.sources.length === 0 ? 'No leads in this period.' : undefined}
           summary={{
-            columns: ['Source or partner', 'Leads'],
-            rows: [
-              ...data.sources
-                .slice(0, DASHBOARD_TOP_SOURCES)
-                .map((entry) => [
-                  entry.key === '(none)' ? 'No UTM source' : entry.key,
-                  entry.total,
-                ]),
-              ...data.partners
-                .slice(0, DASHBOARD_TOP_SOURCES)
-                .map((entry) => [`Partner ${entry.name ?? entry.code}`, entry.total]),
-            ],
+            columns: ['Source', 'Leads'],
+            rows: data.sources
+              .slice(0, DASHBOARD_TOP_SOURCES)
+              .map((entry) => [entry.key === '(none)' ? 'No UTM source' : entry.key, entry.total]),
           }}
         >
-          <div className="grid gap-5 sm:grid-cols-2 xl:grid-cols-1">
-            <div>
-              <h3 className="mb-2 text-sm font-medium">Sources</h3>
-              <BarList
-                label="Top sources"
-                items={data.sources.slice(0, DASHBOARD_TOP_SOURCES).map((entry) => ({
-                  key: entry.key,
-                  label: entry.key === '(none)' ? 'No UTM source' : entry.key,
-                  total: entry.total,
-                }))}
-              />
-            </div>
-            <div>
-              <h3 className="mb-2 text-sm font-medium">Partners</h3>
-              {data.partners.length === 0 ? (
-                <p className="text-sm text-muted-foreground">No partner leads in this period.</p>
-              ) : (
-                <BarList
-                  label="Top partners"
-                  items={data.partners.slice(0, DASHBOARD_TOP_SOURCES).map((entry) => ({
-                    key: entry.code,
-                    label: entry.name ?? entry.code,
-                    ...(entry.name ? { detail: entry.code } : {}),
-                    total: entry.total,
-                  }))}
-                />
-              )}
-            </div>
-          </div>
+          <BarList
+            label="Top sources"
+            items={data.sources.slice(0, DASHBOARD_TOP_SOURCES).map((entry) => ({
+              key: entry.key,
+              label: entry.key === '(none)' ? 'No UTM source' : entry.key,
+              total: entry.total,
+            }))}
+          />
         </ChartCard>
       </div>
-      <div className="grid gap-6 xl:grid-cols-2">
-        {children}
-        {data.sourceSales.length > 0 ? (
+      <ChartCard
+        id="chart-flow"
+        drawingIsAccessible
+        title="Where leads end up"
+        description="Leads that arrived in the period and where they stand now. Click a stage to open its leads."
+        empty={outcomes.length === 0 ? 'No leads in this period.' : undefined}
+      >
+        <LeadFlow
+          outcomes={outcomes}
+          hrefOf={(entry) => leadsHref(workspaceSlug, { type: entry.leadType, stage: entry.stage })}
+        />
+      </ChartCard>
+      <div className="grid gap-6 xl:grid-cols-2 xl:[&>:last-child:nth-child(odd)]:col-span-2">
+        {open > 0 ? (
           <ChartCard
-            id="chart-source-sales"
+            id="chart-open-age"
             drawingIsAccessible
-            title="Sales by source"
-            description="New leads from each source in the period, how many are won, and the win rate."
-            summary={{
-              columns: ['Source', 'Leads', 'Won', 'Win rate'],
-              rows: data.sourceSales.map((entry) => [
-                sourceName(entry.key),
-                entry.total,
-                entry.won,
-                percentText(entry.won, entry.total),
-              ]),
-            }}
+            title="Open leads waiting"
+            description="Every lead open right now, by how long ago it arrived."
           >
-            <BarList
-              label="Sales by source"
-              items={data.sourceSales.map((entry) => ({
-                key: entry.key,
-                label: sourceName(entry.key),
-                detail: `${numberFormat.format(entry.won)} won · ${percentText(entry.won, entry.total)}`,
-                total: entry.total,
-              }))}
-            />
+            <Headline value={numberFormat.format(waiting)}>
+              of {numberFormat.format(open)} open {open === 1 ? 'lead has' : 'leads have'} waited a
+              week or more
+            </Headline>
+            <OpenAgeColumns buckets={data.openAge} />
           </ChartCard>
         ) : null}
-        {notSold.length > 0 ? (
+        {arrivals.busiest ? (
           <ChartCard
-            id="chart-not-sold"
+            id="chart-arrivals"
             drawingIsAccessible
-            title="Why leads didn't buy"
-            description="New leads in the period that ended at a closing stage other than won."
-            summary={{
-              columns: ['Stage', 'Leads'],
-              rows: notSold.map((entry) => [entry.label, entry.total]),
-            }}
+            title="When leads arrive"
+            description="New leads in the period by weekday and time of day, Toronto time."
           >
-            <BarList label="Why leads didn't buy" items={notSold} />
+            <Headline value={`${arrivals.busiest.weekday}, ${arrivals.busiest.from}`}>
+              to {arrivals.busiest.to} is the busiest time, with{' '}
+              {numberFormat.format(arrivals.busiest.total)}{' '}
+              {arrivals.busiest.total === 1 ? 'lead' : 'leads'}
+            </Headline>
+            <ArrivalsHeatmap arrivals={arrivals} />
           </ChartCard>
         ) : null}
-        {data.timeToWin.won > 0 ? (
+        {plans.length > 0 || mix.length > 1 ? (
           <ChartCard
-            id="chart-time-to-win"
+            id="chart-mix"
             drawingIsAccessible
-            title="Time to win"
-            description="Days from a lead arriving to it being won, for leads won in the period."
-            summary={{
-              columns: ['Days', 'Won leads'],
-              rows: data.timeToWin.buckets.map((entry) => [
-                TIME_TO_WIN_LABELS[entry.key] ?? entry.key,
-                entry.total,
-              ]),
-            }}
+            title={plans.length > 0 ? 'What customers choose' : 'Leads by type'}
+            description={
+              plans.length === 0
+                ? 'New leads in the period.'
+                : leadType === 'sim_order'
+                  ? 'New orders in the period by plan and by SIM type.'
+                  : 'New leads in the period by plan.'
+            }
           >
-            <p className="mb-3 text-sm text-muted-foreground">
-              Typical:{' '}
-              <span className="text-lg font-semibold text-foreground tabular-nums">
-                {daysText(data.timeToWin.medianDays)}
-              </span>{' '}
-              · {numberFormat.format(data.timeToWin.won)} won
-            </p>
-            <BarList
-              label="Time to win"
-              items={data.timeToWin.buckets.map((entry) => ({
-                key: entry.key,
-                label: TIME_TO_WIN_LABELS[entry.key] ?? entry.key,
-                total: entry.total,
-              }))}
-            />
-          </ChartCard>
-        ) : null}
-        {data.firstResponse.leads > 0 ? (
-          <ChartCard
-            id="chart-first-response"
-            drawingIsAccessible
-            title="First response time"
-            description="How soon someone first worked a new lead (a note, stage change or edit). Faster replies win more."
-            summary={{
-              columns: ['Measure', 'Leads'],
-              rows: [
-                ['Within an hour', data.firstResponse.withinHour],
-                ['Within a day', data.firstResponse.withinDay],
-                ['Not worked yet', data.firstResponse.never],
-              ],
-            }}
-          >
-            <p className="mb-3 text-sm text-muted-foreground">
-              Typical:{' '}
-              <span className="text-lg font-semibold text-foreground tabular-nums">
-                {hoursText(data.firstResponse.medianHours)}
-              </span>
-            </p>
-            <BarList
-              label="First response time"
-              items={[
-                {
-                  key: 'hour',
-                  label: 'Within an hour',
-                  detail: percentText(data.firstResponse.withinHour, data.firstResponse.leads),
-                  total: data.firstResponse.withinHour,
-                },
-                {
-                  key: 'day',
-                  label: 'Within a day',
-                  detail: percentText(data.firstResponse.withinDay, data.firstResponse.leads),
-                  total: data.firstResponse.withinDay,
-                },
-                {
-                  key: 'never',
-                  label: 'Not worked yet',
-                  detail: percentText(data.firstResponse.never, data.firstResponse.leads),
-                  total: data.firstResponse.never,
-                },
-              ]}
-            />
+            <div className="flex flex-col gap-6">
+              {plans.length > 0 ? <Donut data={plans} /> : null}
+              {mix.length > 1 ? (
+                <SplitBar
+                  label={leadType === 'sim_order' ? 'SIM type' : 'Lead type'}
+                  parts={mix.map((entry, index) => ({
+                    key: entry.label,
+                    label: entry.label,
+                    total: entry.total,
+                    color: color(index),
+                  }))}
+                />
+              ) : null}
+            </div>
           </ChartCard>
         ) : null}
         {data.cities.length > 0 ? (
           <ChartCard
             id="chart-cities"
             drawingIsAccessible
-            title="Leads by city"
-            description="The cities with the most new leads in the period, and how many are won."
-            summary={{
-              columns: ['City', 'Leads', 'Won'],
-              rows: data.cities.map((entry) => [entry.key, entry.total, entry.won]),
-            }}
+            title="Top cities"
+            description="The cities with the most new leads in the period, and the share won in each."
           >
-            <BarList
-              label="Leads by city"
-              items={data.cities.map((entry) => ({
-                key: entry.key,
-                label: entry.key,
-                detail: `${numberFormat.format(entry.won)} won`,
-                total: entry.total,
-              }))}
-            />
+            <CityTiles cities={data.cities} />
           </ChartCard>
         ) : null}
-        <ChartCard
-          id="chart-funnel"
-          drawingIsAccessible
-          title="Funnel by stage"
-          description="Leads created in the period that reached each stage, with the share of the step before."
-          empty={
-            !leadType
-              ? 'Choose a lead type to see its funnel.'
-              : steps.length === 0 || (steps[0]?.reached ?? 0) === 0
-                ? 'No leads in this period.'
-                : undefined
-          }
-          summary={{
-            columns: ['Stage', 'Reached', 'From the step before'],
-            rows: steps.map((step) => [
-              leadType ? leadStageLabel(leadType, step.stage) : step.stage,
-              step.reached,
-              step.conversion === null ? '' : percentFormat.format(step.conversion),
-            ]),
-          }}
-        >
-          {leadType ? (
-            <Funnel
-              steps={steps}
-              stageLabel={(stage) => leadStageLabel(leadType, stage)}
-              hrefOf={(stage) => leadsHref(workspaceSlug, { type: leadType, stage })}
-            />
-          ) : null}
-        </ChartCard>
-
-        {showMix ? (
+        {rates ? (
           <ChartCard
-            id="chart-mix"
+            id="chart-win-rate"
             drawingIsAccessible
-            title="Mix"
-            description={
-              leadType === 'sim_order'
-                ? 'Orders by plan, and eSIM against physical SIM.'
-                : leadType === undefined
-                  ? 'Leads by plan, and by lead type.'
-                  : 'Leads by plan.'
-            }
-            empty={
-              data.mix.plans.length === 0 && mix.length === 0
-                ? 'No orders in this period.'
-                : undefined
-            }
-            summary={{
-              columns: ['Part', 'Leads'],
-              rows: [
-                ...data.mix.plans.map((entry) => [entry.name, entry.total]),
-                ...mix.map((entry) => [entry.label, entry.total]),
-              ],
-            }}
+            title="Which sources turn into sales"
+            description="Share of each source's new leads that are won, against the average."
           >
-            <div className="flex flex-col gap-6">
-              {data.mix.plans.length > 0 ? (
-                <BarList
-                  label="Plans"
-                  items={data.mix.plans.map((entry) => ({
-                    key: entry.planId ?? 'none',
-                    label: entry.name,
-                    total: entry.total,
-                  }))}
-                />
-              ) : null}
-              {mix.length > 0 ? <Donut data={mix} /> : null}
-            </div>
+            <WinRateDots rates={rates} />
           </ChartCard>
         ) : null}
-
-        {showStatus ? (
+        {showResponse ? (
           <ChartCard
-            id="chart-status"
-            title="Payment and commission status"
-            description="Orders created in the period, by payment status and by carrier commission status."
-            empty={
-              data.statuses.payment.length === 0 && data.statuses.commission.length === 0
-                ? 'No orders in this period.'
-                : undefined
-            }
-            summary={{
-              columns: ['Status', 'Orders'],
-              rows: [
-                ...data.statuses.payment.map((entry) => [
-                  `Payment: ${statusLabel(entry.key)}`,
-                  entry.total,
-                ]),
-                ...data.statuses.commission.map((entry) => [
-                  `Commission: ${statusLabel(entry.key)}`,
-                  entry.total,
-                ]),
-              ],
-            }}
+            id="chart-first-response"
+            drawingIsAccessible
+            title="How fast we reply"
+            description="Time until someone first worked a new lead: a note, a stage change or an edit."
           >
-            <StatusBars
-              rows={[
+            <Headline value={hoursText(firstResponse.medianHours)}>is the typical wait</Headline>
+            <SplitBar
+              label="First reply"
+              parts={[
                 {
-                  label: 'Payment',
-                  parts: data.statuses.payment.map((entry) => ({
-                    key: `payment:${entry.key}`,
-                    label: statusLabel(entry.key),
-                    total: entry.total,
-                  })),
+                  key: 'hour',
+                  label: 'Within an hour',
+                  total: firstResponse.withinHour,
+                  color: 'var(--crm-success)',
                 },
                 {
-                  label: 'Commission',
-                  parts: data.statuses.commission.map((entry) => ({
-                    key: `commission:${entry.key}`,
-                    label: statusLabel(entry.key),
-                    total: entry.total,
-                  })),
+                  key: 'day',
+                  label: 'Same day',
+                  total: firstResponse.withinDay - firstResponse.withinHour,
+                  color: 'var(--chart-1)',
+                },
+                {
+                  key: 'later',
+                  label: 'Later',
+                  total: answered - firstResponse.withinDay,
+                  color: 'var(--crm-warning)',
+                },
+                {
+                  key: 'never',
+                  label: 'Not worked yet',
+                  total: firstResponse.never,
+                  color: 'var(--crm-danger)',
                 },
               ]}
             />
           </ChartCard>
         ) : null}
 
-        {data.commissionTrend && data.commission?.anyPlanHasCommission ? (
-          <ChartCard
-            id="chart-commission"
-            title="Commission earned over time"
-            description={`Per ${data.group}, by won date. Owner only.`}
-            empty={
-              data.commissionTrend.every((entry) => entry.earnedMinor === 0)
-                ? 'No commission earned in this period.'
-                : undefined
-            }
-            summary={{
-              columns: ['Bucket', 'Earned'],
-              rows: data.commissionTrend.map((entry) => [
-                bucketLabel(entry.bucket, data.group),
-                moneyFormat.format(entry.earnedMinor / 100),
-              ]),
-            }}
-          >
-            <MoneyBars data={data.commissionTrend} group={data.group} />
-          </ChartCard>
-        ) : null}
-
-        <Card className={cn('min-w-0', teamAlone && 'xl:col-span-2')}>
-          <CardContent className="flex flex-col gap-3">
-            <div>
-              <h2 className="text-base font-medium">Team</h2>
-              <p className="text-sm text-muted-foreground">
-                Leads created in the period per assignee, those won, and their overdue follow-ups.
-              </p>
-            </div>
-            {data.team.length === 0 ? (
-              <p className="text-sm text-muted-foreground">No leads in this period.</p>
-            ) : (
+        {showTeam ? (
+          <Card className="min-w-0">
+            <CardContent className="flex flex-col gap-3">
+              <div>
+                <h2 className="text-base font-medium">Team</h2>
+                <p className="text-sm text-muted-foreground">
+                  Leads created in the period per assignee, those won, and their overdue follow-ups.
+                </p>
+              </div>
               <div className="overflow-x-auto">
                 <table className="w-full text-sm">
                   <caption className="sr-only">Team</caption>
@@ -1090,17 +836,31 @@ function Charts({
                   </tbody>
                 </table>
               </div>
-            )}
-          </CardContent>
-        </Card>
+            </CardContent>
+          </Card>
+        ) : null}
       </div>
     </div>
   );
 }
 
-/** Whether any order carries a status other than "not set". */
+/** A chart's one-line answer, above the drawing. */
+function Headline({ value, children }: { value: string; children: ReactNode }) {
+  return (
+    <p className="mb-4 text-sm text-muted-foreground">
+      <span className="text-xl font-semibold tracking-tight text-foreground tabular-nums">
+        {value}
+      </span>{' '}
+      {children}
+    </p>
+  );
+}
+
+/** Whether any order carries a payment that is due or made (not merely "not needed"). */
 function hasRecorded(statuses: readonly { key: string; total: number }[]): boolean {
-  return statuses.some((entry) => entry.key !== '(not set)' && entry.total > 0);
+  return statuses.some(
+    (entry) => entry.key !== '(not set)' && entry.key !== 'not_needed' && entry.total > 0,
+  );
 }
 
 /**
@@ -1141,8 +901,8 @@ function FollowUpsDue({
   const total = due.data?.page.total ?? 0;
 
   return (
-    <Card className="min-w-0">
-      <div className="crm-card-heading">
+    <Card className="crm-insight-surface crm-insight-panel min-w-0">
+      <div className="crm-card-heading rounded-t-[inherit]" data-insight-heading>
         <BellRingIcon aria-hidden="true" />
         <div className="min-w-0 flex-1">
           <h2 className="text-base font-medium">Follow-ups due</h2>
@@ -1173,7 +933,7 @@ function FollowUpsDue({
             Nothing due. A task shows up here on the day it is due.
           </p>
         ) : (
-          <ul className="-mx-2 divide-y">
+          <ul className="-mx-2 grid gap-x-6 lg:grid-cols-2">
             {tasks.map((task) => {
               const lead = task.lead;
               const body = (
@@ -1210,7 +970,7 @@ function FollowUpsDue({
                 </>
               );
               return (
-                <li key={task.id}>
+                <li key={task.id} className="min-w-0 border-b">
                   {lead ? (
                     <Link
                       href={`/w/${workspaceSlug}/leads/${lead.id}`}

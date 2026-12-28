@@ -130,6 +130,7 @@ export const domainErrorCodeSchema = z.enum([
   'plan_name_taken',
   'plan_limit',
   'illegal_stage_move',
+  'lead_stage_locked',
   'activation_details_required',
   'documents_override_not_allowed',
   'idempotency_in_progress',
@@ -147,9 +148,25 @@ export const domainErrorCodeSchema = z.enum([
   'automation_version_not_found',
   'automation_run_not_found',
   'automation_archived',
+  'connection_not_found',
+  'connection_limit_reached',
+  'connection_secret_required',
+  // Connected apps (`connected-apps.ts`): a key that is missing, unknown or
+  // revoked (401), one without the action's permission (403), a key that is
+  // not on the site (404), a site at `APP_KEY_MAX` (409), a lead already sent
+  // the day's mails by apps (429), and a deployment that cannot make an
+  // unsubscribe link (503).
+  'app_key_invalid',
+  'app_permission_denied',
+  'app_key_not_found',
+  'app_key_limit_reached',
+  'app_email_limit_reached',
+  'unsubscribe_link_unavailable',
   'email_template_not_found',
   'email_template_builtin',
   'email_template_limit_reached',
+  // Settings → Branding saved before its migration is applied (409).
+  'branding_not_ready',
   // The staff AI assistant. `ai_unavailable` covers the owner's switch, a
   // deployment without its key or model, and a site outside the allowlist, so a
   // disabled feature tells a caller who may know nothing about the cause.

@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from 'react';
 import {
   allowedStageMoves,
   defaultPropertyLayout,
@@ -31,13 +31,17 @@ import {
   TabsList,
   TabsTrigger,
   TabsContent,
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
 } from '@canadian-plans/ui';
 import {
   ArchiveIcon,
-  ChevronDownIcon,
   MailIcon,
   PhoneIcon,
   ArrowLeftIcon,
+  CheckIcon,
   CopyIcon,
   FilesIcon,
   HistoryIcon,
@@ -45,6 +49,19 @@ import {
   ListTodoIcon,
   StickyNoteIcon,
   RotateCcwIcon,
+  CalendarIcon,
+  CircleDotIcon,
+  FileCheckIcon,
+  FlagIcon,
+  GlobeIcon,
+  InfoIcon,
+  MapPinIcon,
+  PackageIcon,
+  PlaneLandingIcon,
+  ClockIcon,
+  TagIcon,
+  UserIcon,
+  type LucideIcon,
 } from 'lucide-react';
 import {
   approveChangeRequest,
@@ -80,6 +97,15 @@ import { LoadingSkeleton } from '../crm/loading-skeleton';
 import { LEAD_WORK_SAVED } from '../../lib/lead-work-events';
 import { countryFlag, countryName } from '../../lib/countries';
 import { readableSource } from '../../lib/source-label';
+import { leadEssentials } from './lead-essentials';
+import {
+  CollapsibleSection,
+  DROPDOWN_GROUP,
+  PropertyRow,
+  RecordRow,
+  RecordSection,
+  SectionHeading,
+} from './record-section';
 import { ContactEditor, contactConflictText } from './lead-contact-editor';
 
 const ATTRIBUTION_LABELS: Record<string, string> = {
@@ -93,16 +119,30 @@ const ATTRIBUTION_LABELS: Record<string, string> = {
   referrerHost: 'Referrer',
 };
 
-/** Up to two initials for the avatar; a dot when there is no name to draw from. */
-function initials(name: string): string {
-  const letters = name
-    .split(/\s+/)
-    .map((part) => Array.from(part)[0] ?? '')
-    .filter((letter) => /\p{L}/u.test(letter));
-  if (letters.length === 0) return '·';
-  return (letters.length === 1 ? letters : [letters[0], letters[letters.length - 1]])
-    .join('')
-    .toUpperCase();
+/** A header action as an icon alone; its name shows on hover and on keyboard focus. */
+function HeaderIconButton({
+  label,
+  icon: Icon,
+  className,
+  ...props
+}: Omit<ComponentProps<typeof Button>, 'children'> & { label: string; icon: LucideIcon }) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          aria-label={label}
+          className={cn('size-8 text-muted-foreground hover:text-foreground', className)}
+          {...props}
+        >
+          <Icon className="size-4" aria-hidden="true" />
+        </Button>
+      </TooltipTrigger>
+      <TooltipContent side="bottom">{label}</TooltipContent>
+    </Tooltip>
+  );
 }
 
 /** `not_needed` as staff read it: "Not needed". */
@@ -111,16 +151,13 @@ function words(value: string): string {
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
-/**
- * The details as one card: each section keeps its heading and Edit, divided by
- * a rule instead of standing as a card of its own.
- */
-const DETAILS_SIDEBAR =
-  'flex min-w-0 flex-col divide-y overflow-hidden rounded-xl border bg-card shadow-sm ' +
-  '[&_[data-slot=card]]:rounded-none [&_[data-slot=card]]:border-0 [&_[data-slot=card]]:bg-transparent [&_[data-slot=card]]:shadow-none ' +
-  '[&_.flex.flex-col.gap-4]:gap-0 [&_.flex.flex-col.gap-4]:divide-y';
+/** The details on the full page: one card holding the same list as the panel. */
+const DETAILS_SIDEBAR = 'flex min-w-0 flex-col gap-5 rounded-xl border bg-card p-4 sm:p-5';
 
 export interface KeyFact {
+  icon?: LucideIcon;
+  /** Only in the full page's strip: the panel has it in a dropdown or a tab. */
+  pageOnly?: boolean;
   label: string;
   value: ReactNode;
 }
@@ -133,7 +170,7 @@ export interface KeyFact {
 export function KeyFacts({ facts }: { facts: readonly KeyFact[] }) {
   return (
     <div role="group" aria-label="Key facts">
-      <dl className="flex flex-wrap gap-px overflow-hidden rounded-lg border bg-border text-sm">
+      <dl className="flex flex-wrap gap-px overflow-hidden rounded-lg border bg-border text-[13px]">
         {facts.map((fact) => (
           <div
             key={fact.label}
@@ -149,14 +186,9 @@ export function KeyFacts({ facts }: { facts: readonly KeyFact[] }) {
   );
 }
 
-function Field({ label, children }: { label: string; children: ReactNode }) {
-  return (
-    <div className="grid grid-cols-[8.5rem_minmax(0,1fr)] gap-3 py-1.5 text-sm">
-      <dt className="text-muted-foreground">{label}</dt>
-      <dd className="min-w-0 break-words">{children}</dd>
-    </div>
-  );
-}
+/** A select that reads as a value until pointed at, as a property does in Linear. */
+const PANEL_SELECT =
+  'h-8 -ml-3 border-transparent bg-transparent! px-2 font-medium shadow-none hover:bg-muted/70! dark:hover:bg-muted/60!';
 
 /**
  * The lead page, laid out like a CRM record: the stage, owner and archive in
@@ -164,23 +196,37 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
  * tasks and the timeline on the right. Roles that only read leads see the
  * stage and source without the customer's details. In the inbox's side panel
  * (`variant="panel"`) the same record goes without the page's chrome, in one
- * column, with Home, Tasks, Notes, Files and Activity tabs. Drafts stay mounted
+ * column: who the lead is and the actions first, then Home, Tasks, Notes, Files
+ * and Activity tabs, Home opening on one list of the lead's properties. Drafts stay mounted
  * while switching sections.
  */
-export function LeadRecord({
-  workspaceSlug,
-  leadId,
-  variant = 'page',
-  onChange,
-}: {
+interface LeadRecordProps {
   workspaceSlug: string;
   leadId: string;
   variant?: 'page' | 'panel';
   /** After any change saved here (stage, owner, properties, notes, tasks, archive, opened). */
   onChange?(): void;
+}
+
+export function LeadRecord(props: LeadRecordProps) {
+  const workspace = useLeadWorkspace(props.workspaceSlug);
+  const properties = usePropertyModel(workspace.workspaceId);
+  return <LeadRecordContent {...props} workspace={workspace} properties={properties} />;
+}
+
+/** The inbox already owns these resources. Its panel only fetches the selected record. */
+export function LeadRecordContent({
+  workspaceSlug,
+  leadId,
+  variant = 'page',
+  onChange,
+  workspace,
+  properties,
+}: LeadRecordProps & {
+  workspace: ReturnType<typeof useLeadWorkspace>;
+  properties: ReturnType<typeof usePropertyModel>;
 }) {
-  const { workspaceId, accessToken, members } = useLeadWorkspace(workspaceSlug);
-  const properties = usePropertyModel(workspaceId);
+  const { workspaceId, accessToken, members } = workspace;
   const catalog = properties.catalog;
   const load = useMemo(
     () =>
@@ -205,7 +251,6 @@ export function LeadRecord({
         event.detail?.leadId === leadId
       ) {
         void reload();
-        onChangeRef.current?.();
       }
     };
     window.addEventListener(LEAD_WORK_SAVED, saved);
@@ -237,7 +282,16 @@ export function LeadRecord({
   const [simEmail, setSimEmail] = useState<'ask' | 'sending' | 'sent'>();
   const [simEmailMessage, setSimEmailMessage] = useState<string>();
   const [editingContact, setEditingContact] = useState(false);
-  const [panelTab, setPanelTab] = useState('home');
+  const [panelTab, selectTab] = useState('home');
+  // Counts the jumps to the order's details, which open their dropdowns.
+  const [orderJumps, setOrderJumps] = useState(0);
+  // Avoid mounting hidden editors and the timeline until the first visit.
+  // Keep visited tabs mounted so an unsaved draft survives tab changes.
+  const [visited, setVisited] = useState<ReadonlySet<string>>(() => new Set(['home']));
+  function setPanelTab(tab: string) {
+    selectTab(tab);
+    setVisited((previous) => (previous.has(tab) ? previous : new Set(previous).add(tab)));
+  }
   const [message, setMessage] = useState<string>();
   // The stage a move waits on details for (the dispatch or activation dialog).
   const [moveTo, setMoveTo] = useState<string>();
@@ -295,6 +349,8 @@ export function LeadRecord({
   const waitingChange = pendingChangeRequest(activities);
   const shownRequest =
     record.data.changeRequest ?? (decided?.leadId === leadId ? decided.request : undefined);
+  // An older backend does not say who may archive; there, whoever manages leads may.
+  const canArchive = access.archive ?? access.manage;
   const canWrite = access.manage && lead.deletedAt === null;
   const stages = leadTypeEntry(lead.leadType)?.stages ?? [];
   const stageListed = stages.some((entry) => entry.key === lead.stage);
@@ -321,7 +377,7 @@ export function LeadRecord({
       ? payload.simNumber
       : undefined;
   const attribution = Object.entries(lead.attribution).filter(
-    ([key, value]) => value !== undefined && key !== 'partnerCodeMatched',
+    ([key, value]) => value !== undefined && key !== 'partnerCodeMatched' && key !== 'partnerCode',
   );
   const self = members.find((member) => member.isSelf);
 
@@ -625,10 +681,11 @@ export function LeadRecord({
   const unreviewed = documents.filter((document) => document.review === null).length;
   const keyFacts: KeyFact[] = access.contacts
     ? [
-        ...(planName ? [{ label: 'Plan', value: planName }] : []),
+        ...(planName ? [{ icon: PackageIcon, label: 'Plan', value: planName }] : []),
         ...(countdownField && countdownDay
           ? [
               {
+                icon: PlaneLandingIcon,
                 label: countdownField.label,
                 value: (
                   <>
@@ -638,16 +695,20 @@ export function LeadRecord({
               },
             ]
           : []),
-        ...(lead.order ? [{ label: 'Payment', value: words(lead.order.paymentStatus) }] : []),
+        ...(lead.order
+          ? [{ pageOnly: true, label: 'Payment', value: words(lead.order.paymentStatus) }]
+          : []),
         ...(documents.length > 0
           ? [
               {
+                icon: FilesIcon,
                 label: 'Documents',
                 value: unreviewed > 0 ? `${String(unreviewed)} to review` : 'All reviewed',
               },
             ]
           : []),
         {
+          pageOnly: true,
           label: 'Next task',
           value: nextTask?.dueAt
             ? followUpLabel(nextTask.dueAt)
@@ -655,7 +716,7 @@ export function LeadRecord({
               ? `${String(openTaskCount)} open, no due date`
               : 'None',
         },
-        { label: 'Source', value: readableSource(lead.source) },
+        { pageOnly: true, label: 'Source', value: readableSource(lead.source) },
       ]
     : [];
   const keyFactsRow = keyFacts.length > 1 ? <KeyFacts facts={keyFacts} /> : null;
@@ -663,6 +724,7 @@ export function LeadRecord({
   // In the panel a card may sit on another tab: open it first, then scroll
   // once that tab has rendered. Focus moves to the card for keyboard users.
   function jumpTo(target: LeadAttentionTarget) {
+    if (target === 'order') setOrderJumps((count) => count + 1);
     if (inPanel)
       setPanelTab(
         target === 'documents' || (target === 'change-request' && requestOnFilesOnly)
@@ -687,14 +749,13 @@ export function LeadRecord({
     ) : null;
 
   const activeTab = !access.contacts && panelTab !== 'files' ? 'home' : panelTab;
-  const showOverview = !inPanel || activeTab === 'home';
   const headerChips = (
     <>
-      <span className="rounded-md bg-muted/60 px-2 py-1 font-medium text-foreground">
+      <span className="rounded-md border bg-muted/50 px-2 py-0.5 font-medium text-foreground">
         {leadTypeLabel(lead.leadType)}
       </span>
       {lead.externalRef ? (
-        <span className="max-w-full break-words rounded-md border px-2 py-1 font-mono text-[11px]">
+        <span className="max-w-full break-words rounded-md border px-2 py-0.5 font-mono text-[11px]">
           {lead.externalRef}
         </span>
       ) : null}
@@ -710,7 +771,7 @@ export function LeadRecord({
     <NativeSelect
       value={lead.stage}
       disabled={saving}
-      className={inPanel ? undefined : 'sm:h-8 sm:w-52'}
+      className={inPanel ? PANEL_SELECT : 'sm:h-8 sm:w-52'}
       onChange={(event) => changeStage(event.target.value)}
     >
       {stageListed ? null : <option value={lead.stage}>{lead.stage}</option>}
@@ -725,7 +786,7 @@ export function LeadRecord({
     <NativeSelect
       value={lead.assignedActorId ?? ''}
       disabled={saving}
-      className={inPanel ? undefined : 'sm:h-8 sm:w-52'}
+      className={inPanel ? PANEL_SELECT : 'sm:h-8 sm:w-52'}
       onChange={(event) => void update({ assignedActorId: event.target.value || null })}
     >
       <option value="">Unassigned</option>
@@ -743,24 +804,54 @@ export function LeadRecord({
       ) : null}
     </NativeSelect>
   );
-  // The panel keeps its boxed controls; the page puts them in one quiet row under the
-  // title, label beside control from `sm` and stacked in two columns on a phone.
+  const assignee = lead.assignedActorId
+    ? members.find((member) => member.actorId === lead.assignedActorId)
+    : undefined;
+  // The panel lists Stage, Assignee and the key facts as one column of properties;
+  // the page puts the controls in one quiet row under the title, label beside
+  // control from `sm` and stacked in two columns on a phone.
   const workControls = inPanel ? (
-    <div className="grid grid-cols-2 gap-3 rounded-lg border bg-muted/30 p-3">
-      {canWrite ? (
-        <>
-          <label className="flex min-w-0 flex-col gap-1.5">
-            <span className="text-xs font-medium text-muted-foreground">Stage</span>
-            {stageSelect}
-          </label>
-          <label className="flex min-w-0 flex-col gap-1.5">
-            <span className="text-xs font-medium text-muted-foreground">Assignee</span>
-            {assigneeSelect}
-          </label>
-        </>
-      ) : (
-        <StageBadge leadType={lead.leadType} stage={lead.stage} />
-      )}
+    <div
+      role="group"
+      aria-label="Properties"
+      data-slot="lead-properties"
+      className="flex flex-col gap-1 rounded-xl border bg-card px-3 pt-1 pb-2"
+    >
+      <SectionHeading>Overview</SectionHeading>
+      <div>
+        {canWrite ? (
+          <>
+            <PropertyRow icon={CircleDotIcon} label="Stage" control>
+              {stageSelect}
+            </PropertyRow>
+            <PropertyRow icon={UserIcon} label="Assignee" control>
+              {assigneeSelect}
+            </PropertyRow>
+          </>
+        ) : (
+          <>
+            <PropertyRow icon={CircleDotIcon} label="Stage">
+              <StageBadge leadType={lead.leadType} stage={lead.stage} />
+            </PropertyRow>
+            {access.contacts ? (
+              <PropertyRow icon={UserIcon} label="Assignee">
+                {assignee
+                  ? memberName(assignee)
+                  : lead.assignedActorId
+                    ? 'Former teammate'
+                    : 'Unassigned'}
+              </PropertyRow>
+            ) : null}
+          </>
+        )}
+        {keyFacts
+          .filter((fact) => !fact.pageOnly)
+          .map((fact) => (
+            <PropertyRow key={fact.label} icon={fact.icon ?? InfoIcon} label={fact.label}>
+              {fact.value}
+            </PropertyRow>
+          ))}
+      </div>
     </div>
   ) : canWrite ? (
     <div
@@ -784,33 +875,28 @@ export function LeadRecord({
 
   const header = (
     <div
-      className={cn('flex flex-col', inPanel ? 'gap-4' : 'gap-3 rounded-2xl border bg-card p-5')}
+      className={cn(
+        'flex flex-col',
+        inPanel ? 'gap-3' : 'gap-4 rounded-xl border bg-card p-4 sm:p-5',
+      )}
       data-slot="lead-record-header"
     >
       {inPanel ? null : (
         <Link
           href={`/w/${workspaceSlug}/leads?type=${lead.leadType}`}
-          className="inline-flex w-fit items-center gap-1 text-sm text-muted-foreground hover:text-foreground"
+          className="inline-flex w-fit items-center gap-1.5 rounded-sm text-[13px] text-muted-foreground hover:text-foreground focus-visible:outline-ring"
         >
           <ArrowLeftIcon className="size-4" aria-hidden="true" /> {leadTypeLabel(lead.leadType)}{' '}
           leads
         </Link>
       )}
-      <div
-        className={cn('flex flex-wrap gap-x-4 gap-y-3', inPanel ? 'items-start' : 'items-center')}
-      >
-        <span
-          className="flex size-10 shrink-0 items-center justify-center rounded-full bg-primary/10 text-sm font-semibold text-primary"
-          aria-hidden="true"
-        >
-          {initials(leadDisplayName(lead.contact))}
-        </span>
+      <div className={cn('flex gap-x-4', inPanel ? 'items-start' : 'items-center')}>
         {inPanel ? (
           <div className="min-w-0 flex-1">
-            <Title className="text-xl leading-7 font-semibold tracking-tight break-words">
+            <Title className="text-xl leading-7 font-semibold tracking-tight text-balance break-words">
               {leadDisplayName(lead.contact)}
             </Title>
-            <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+            <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
               {headerChips}
             </div>
           </div>
@@ -825,69 +911,53 @@ export function LeadRecord({
             </div>
           </div>
         )}
-        <div
-          className={cn('flex flex-wrap items-center gap-2', inPanel ? 'w-full' : 'justify-end')}
-        >
-          {access.contacts && lead.contact.email ? (
-            <Button asChild variant="outline" size="sm">
-              <a href={`mailto:${lead.contact.email}`}>
-                <MailIcon className="size-4" aria-hidden="true" /> Email
-              </a>
-            </Button>
-          ) : null}
-          {access.contacts && lead.contact.phone ? (
-            <Button asChild variant="outline" size="sm">
-              <a href={`tel:${lead.contact.phone}`}>
-                <PhoneIcon className="size-4" aria-hidden="true" /> Call
-              </a>
-            </Button>
-          ) : null}
-          {access.contacts ? (
-            <Button type="button" variant="outline" size="sm" onClick={() => void copySummary()}>
-              <CopyIcon className="size-4" aria-hidden="true" /> {copied ? 'Copied' : 'Copy info'}
-            </Button>
-          ) : null}
-          <span className={inPanel ? 'ml-auto' : undefined}>
-            {access.manage ? (
-              lead.deletedAt === null ? (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  className="hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive"
-                  disabled={saving}
-                  onClick={() => void setArchived(true)}
-                >
-                  <ArchiveIcon className="size-4" aria-hidden="true" /> Archive
-                </Button>
-              ) : (
-                <Button
-                  type="button"
-                  size="sm"
-                  disabled={saving}
-                  onClick={() => void setArchived(false)}
-                >
-                  <RotateCcwIcon className="size-4" aria-hidden="true" /> Restore
-                </Button>
-              )
+        <TooltipProvider delayDuration={200}>
+          <div className="flex shrink-0 items-center gap-1">
+            {access.contacts ? (
+              <HeaderIconButton
+                label={copied ? 'Copied' : 'Copy info'}
+                icon={copied ? CheckIcon : CopyIcon}
+                onClick={() => void copySummary()}
+              />
             ) : null}
-          </span>
-        </div>
+            {canArchive && lead.deletedAt === null ? (
+              <HeaderIconButton
+                label="Archive"
+                icon={ArchiveIcon}
+                className="hover:bg-destructive/10 hover:text-destructive"
+                disabled={saving}
+                onClick={() => void setArchived(true)}
+              />
+            ) : null}
+            {canArchive && lead.deletedAt !== null ? (
+              <Button
+                type="button"
+                size="sm"
+                disabled={saving}
+                onClick={() => void setArchived(false)}
+              >
+                <RotateCcwIcon className="size-4" aria-hidden="true" /> Restore
+              </Button>
+            ) : null}
+          </div>
+        </TooltipProvider>
       </div>
-      {showOverview ? (
+      {inPanel ? null : (
         <>
+          <LeadAttentionStrip items={attention} onJump={jumpTo} />
           {workControls}
           {keyFactsRow}
-          <LeadAttentionStrip items={attention} onJump={jumpTo} />
         </>
-      ) : null}
+      )}
       {lead.deletedAt ? (
         <p
           role="status"
           className="rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm"
         >
-          This lead is archived (since {dateTimeLabel(lead.deletedAt)}). Restore it to work on it
-          again.
+          This lead is archived (since {dateTimeLabel(lead.deletedAt)}).{' '}
+          {canArchive
+            ? 'Restore it to work on it again.'
+            : 'Ask a manager or the owner to restore it.'}
         </p>
       ) : null}
       {waitingChange ? (
@@ -955,76 +1025,105 @@ export function LeadRecord({
     </div>
   );
 
+  const essentials = leadEssentials(lead.leadType, payload, catalog);
   const contactSection = access.contacts ? (
-    <Card>
-      <CardContent className="flex flex-col gap-2">
-        <div className="flex items-center justify-between">
-          <h2 className="text-base font-semibold">Contact</h2>
-          {canWrite && !editingContact ? (
-            <Button type="button" variant="ghost" size="sm" onClick={() => setEditingContact(true)}>
-              Edit
-            </Button>
+    <RecordSection
+      title="Contact & customer"
+      action={
+        canWrite && !editingContact ? (
+          <Button type="button" variant="ghost" size="sm" onClick={() => setEditingContact(true)}>
+            Edit
+          </Button>
+        ) : null
+      }
+    >
+      {editingContact ? (
+        <ContactEditor
+          contact={lead.contact}
+          saving={saving}
+          onSave={(contact, expectedContact) => void update({ contact, expectedContact })}
+          onCancel={() => setEditingContact(false)}
+        />
+      ) : (
+        <dl>
+          <RecordRow icon={MailIcon} label="Email" copy={lead.contact.email ?? undefined}>
+            {lead.contact.email ? (
+              <a
+                className="underline-offset-2 hover:underline"
+                href={`mailto:${lead.contact.email}`}
+              >
+                {lead.contact.email}
+              </a>
+            ) : (
+              '—'
+            )}
+          </RecordRow>
+          <RecordRow icon={PhoneIcon} label="Phone" copy={lead.contact.phone ?? undefined}>
+            {lead.contact.phone ? (
+              <a className="underline-offset-2 hover:underline" href={`tel:${lead.contact.phone}`}>
+                {lead.contact.phone}
+              </a>
+            ) : (
+              '—'
+            )}
+          </RecordRow>
+          {essentials.dateOfBirth ? (
+            <RecordRow icon={CalendarIcon} label={essentials.dateOfBirth.label}>
+              {essentials.dateOfBirth.value}
+            </RecordRow>
           ) : null}
-        </div>
-        {editingContact ? (
-          <ContactEditor
-            contact={lead.contact}
-            saving={saving}
-            onSave={(contact, expectedContact) => void update({ contact, expectedContact })}
-            onCancel={() => setEditingContact(false)}
-          />
-        ) : (
-          <dl>
-            <Field label="Name">{lead.contact.fullName ?? '—'}</Field>
-            <Field label="Email">
-              {lead.contact.email ? (
-                <a
-                  className="underline-offset-2 hover:underline"
-                  href={`mailto:${lead.contact.email}`}
-                >
-                  {lead.contact.email}
-                </a>
-              ) : (
-                '—'
-              )}
-            </Field>
-            <Field label="Phone">
-              {lead.contact.phone ? (
-                <a
-                  className="underline-offset-2 hover:underline"
-                  href={`tel:${lead.contact.phone}`}
-                >
-                  {lead.contact.phone}
-                </a>
-              ) : (
-                '—'
-              )}
-            </Field>
-            {lead.contact.countryCode ? (
-              <Field label="Country">
-                <span title={lead.contact.countryCode}>
-                  {countryName(lead.contact.countryCode)}
-                </span>
-              </Field>
-            ) : null}
-            {lead.submittedFrom ? (
-              <Field label="Order placed from">
-                <span className="inline-flex flex-wrap items-center gap-x-2">
-                  {lead.submittedFrom.country ? (
-                    <span title={lead.submittedFrom.country}>
-                      <span aria-hidden="true">{countryFlag(lead.submittedFrom.country)}</span>{' '}
-                      {countryName(lead.submittedFrom.country)}
-                    </span>
-                  ) : null}
-                  <span className="font-mono text-xs">{lead.submittedFrom.ip}</span>
-                </span>
-              </Field>
-            ) : null}
-          </dl>
-        )}
-      </CardContent>
-    </Card>
+          {lead.submittedFrom ? (
+            <RecordRow icon={GlobeIcon} label="Order placed from">
+              <span className="inline-flex flex-wrap items-center gap-x-2">
+                {lead.submittedFrom.country ? (
+                  <span title={lead.submittedFrom.country}>
+                    <span aria-hidden="true">{countryFlag(lead.submittedFrom.country)}</span>{' '}
+                    {countryName(lead.submittedFrom.country)}
+                  </span>
+                ) : null}
+                <span className="font-mono text-xs">{lead.submittedFrom.ip}</span>
+              </span>
+            </RecordRow>
+          ) : null}
+        </dl>
+      )}
+    </RecordSection>
   ) : null;
+
+  const { serviceAddress, places } = essentials;
+  const addressSection =
+    access.contacts && (serviceAddress || places.length > 0) ? (
+      <RecordSection title={serviceAddress ? 'Service address' : 'Address'}>
+        <dl>
+          {serviceAddress ? (
+            <RecordRow
+              icon={MapPinIcon}
+              label="Service address"
+              copy={serviceAddress.lines.join(', ')}
+            >
+              {serviceAddress.lines.map((line, index) => (
+                <span
+                  key={line}
+                  className={cn('block', index > 0 && 'font-normal text-muted-foreground')}
+                >
+                  {line}
+                </span>
+              ))}
+            </RecordRow>
+          ) : null}
+          {places.map((place) => (
+            <RecordRow
+              key={place.key}
+              icon={place.key === 'landingCity' ? PlaneLandingIcon : MapPinIcon}
+              label={place.label}
+              copy={place.key === 'landingCity' ? undefined : place.value}
+            >
+              {place.value}
+            </RecordRow>
+          ))}
+        </dl>
+      </RecordSection>
+    ) : null;
 
   const identitySection = (
     <IdentityCheck
@@ -1044,6 +1143,7 @@ export function LeadRecord({
       canDownload={access.downloadDocuments === true}
       canReview={access.reviewDocuments === true && lead.deletedAt === null}
       onReviewed={reviewed}
+      embedded={!inPanel}
     />
   );
 
@@ -1060,6 +1160,7 @@ export function LeadRecord({
       canEdit={canWrite}
       // Everyone who sees the customer's details sees these (the SIN keeps its own reveal).
       canRevealSensitive={access.contacts}
+      openSignal={orderJumps}
       onSave={saveProperties}
     />
   ) : null;
@@ -1122,33 +1223,42 @@ export function LeadRecord({
     ) : null;
 
   const sourceSection = (
-    <Card>
-      <CardContent>
-        {/* Rarely needed: closed until asked for. */}
-        <details className="group flex flex-col gap-2">
-          <summary className="flex cursor-pointer list-none items-center justify-between outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
-            <h2 className="text-base font-semibold">Source</h2>
-            <ChevronDownIcon
-              aria-hidden="true"
-              className="size-4 text-muted-foreground transition-transform group-open:rotate-180"
-            />
-          </summary>
-          <dl className="mt-2">
-            <Field label="Source">
-              <span title={lead.source}>{readableSource(lead.source)}</span>
-            </Field>
-            {attribution.map(([key, value]) => (
-              <Field key={key} label={ATTRIBUTION_LABELS[key] ?? key}>
-                {String(value)}
-              </Field>
-            ))}
-            {lead.consentVersion ? <Field label="Consent">{lead.consentVersion}</Field> : null}
-            <Field label="Received">{dateTimeLabel(lead.createdAt)}</Field>
-            <Field label="Last activity">{dateTimeLabel(lead.updatedAt)}</Field>
-          </dl>
-        </details>
-      </CardContent>
-    </Card>
+    <CollapsibleSection title="Source" summary={readableSource(lead.source)}>
+      <dl>
+        <RecordRow icon={GlobeIcon} label="Source">
+          <span title={lead.source}>{readableSource(lead.source)}</span>
+        </RecordRow>
+        {attribution.map(([key, value]) => (
+          <RecordRow key={key} icon={TagIcon} label={ATTRIBUTION_LABELS[key] ?? key}>
+            {String(value)}
+          </RecordRow>
+        ))}
+        {lead.consentVersion ? (
+          <RecordRow icon={FileCheckIcon} label="Consent">
+            {lead.consentVersion}
+          </RecordRow>
+        ) : null}
+        {access.contacts && lead.contact.countryCode ? (
+          <RecordRow icon={FlagIcon} label="Country">
+            <span title={lead.contact.countryCode}>{countryName(lead.contact.countryCode)}</span>
+          </RecordRow>
+        ) : null}
+        <RecordRow icon={ClockIcon} label="Received">
+          {dateTimeLabel(lead.createdAt)}
+        </RecordRow>
+        <RecordRow icon={HistoryIcon} label="Last activity">
+          {dateTimeLabel(lead.updatedAt)}
+        </RecordRow>
+      </dl>
+    </CollapsibleSection>
+  );
+
+  // Everything past the essentials, each closed until it is asked for.
+  const dropdowns = (
+    <div className={DROPDOWN_GROUP}>
+      {anchored('order', propertiesSection)}
+      {sourceSection}
+    </div>
   );
 
   const tasksSection = (
@@ -1243,9 +1353,12 @@ export function LeadRecord({
         // The panel is narrow: cards sit closer, with less padding and no shadow.
         className="min-w-0 [&_[data-slot=card-content]]:px-4 [&_[data-slot=card]]:gap-3 [&_[data-slot=card]]:rounded-lg [&_[data-slot=card]]:py-4 [&_[data-slot=card]]:shadow-none"
       >
+        {/* Who the lead is and what can be done with it stay above the sections, as a
+            record's header does in Linear, Asana and Attio; the tabs stick under it. */}
+        <div className="bg-card px-4 pt-4 pb-3 sm:px-5">{header}</div>
         <TabsList
           aria-label="Lead sections"
-          className="sticky top-0 z-10 overflow-x-auto bg-background px-2"
+          className="sticky top-0 z-10 min-h-10 w-full justify-start overflow-x-auto rounded-none border-b bg-card px-3"
         >
           <TabsTrigger value="home" className="gap-1.5 px-2 text-xs">
             <HouseIcon className="size-3.5" aria-hidden="true" />
@@ -1286,81 +1399,86 @@ export function LeadRecord({
             </TabsTrigger>
           ) : null}
         </TabsList>
-        <div className="border-b p-4">{header}</div>
         <TabsContent
           value="home"
           hidden={activeTab !== 'home'}
           forceMount
-          className="flex flex-col gap-3 p-4"
+          className="flex flex-col gap-4 p-4 sm:px-5"
         >
+          <LeadAttentionStrip items={attention} onJump={jumpTo} />
+          {workControls}
           {access.contacts && !requestOnFilesOnly
             ? anchored('change-request', changeRequestSection)
             : null}
-          <div className={DETAILS_SIDEBAR}>
-            {contactSection}
-            {anchored('order', propertiesSection)}
-            {simEmailSection}
-            {identitySection}
-            {relatedSection}
-            {sourceSection}
-          </div>
+          {contactSection}
+          {addressSection}
+          {identitySection}
+          {relatedSection}
+          {simEmailSection}
+          {dropdowns}
         </TabsContent>
         {access.contacts ? (
           <>
-            <TabsContent value="tasks" hidden={activeTab !== 'tasks'} forceMount className="p-4">
-              {anchored('tasks', tasksSection)}
-            </TabsContent>
-            <TabsContent value="notes" hidden={activeTab !== 'notes'} forceMount className="p-4">
-              <Card>
-                <CardContent>
-                  <LeadTimeline
-                    mode="notes"
-                    lead={lead}
-                    activities={activities}
-                    members={members}
-                    canWrite={canWrite}
-                    accessToken={accessToken}
-                    workspaceSlug={workspaceSlug}
-                    catalog={catalog}
-                    onNoteAdded={noteAdded}
-                  />
-                </CardContent>
-              </Card>
-            </TabsContent>
+            {visited.has('tasks') ? (
+              <TabsContent value="tasks" hidden={activeTab !== 'tasks'} forceMount className="p-4">
+                {anchored('tasks', tasksSection)}
+              </TabsContent>
+            ) : null}
+            {visited.has('notes') ? (
+              <TabsContent value="notes" hidden={activeTab !== 'notes'} forceMount className="p-4">
+                <Card>
+                  <CardContent>
+                    <LeadTimeline
+                      mode="notes"
+                      lead={lead}
+                      activities={activities}
+                      members={members}
+                      canWrite={canWrite}
+                      accessToken={accessToken}
+                      workspaceSlug={workspaceSlug}
+                      catalog={catalog}
+                      onNoteAdded={noteAdded}
+                    />
+                  </CardContent>
+                </Card>
+              </TabsContent>
+            ) : null}
           </>
         ) : null}
-        <TabsContent
-          value="files"
-          hidden={activeTab !== 'files'}
-          forceMount
-          className="flex flex-col gap-3 p-4"
-        >
-          {/* The customer's uploads waiting for a decision come first, with Approve and Reject. */}
-          {access.contacts && requestHasDocuments
-            ? requestOnFilesOnly
-              ? anchored('change-request', changeRequestSection)
-              : changeRequestSection
-            : null}
-          {documents.length > 0 ? (
-            anchored('documents', documentsSection)
-          ) : access.contacts && requestHasDocuments ? null : (
-            <Card>
-              <CardContent className="flex flex-col items-center gap-2 py-8 text-center">
-                <FilesIcon className="size-6 text-muted-foreground" aria-hidden="true" />
-                <h2 className="text-sm font-medium">No files yet</h2>
-                <p className="text-sm text-muted-foreground">
-                  Documents uploaded for this lead will appear here.
-                </p>
-              </CardContent>
-            </Card>
-          )}
-        </TabsContent>
-        {access.contacts ? (
+        {visited.has('files') ? (
+          <TabsContent
+            value="files"
+            hidden={activeTab !== 'files'}
+            forceMount
+            className="flex flex-col gap-3 p-4"
+          >
+            {/* The customer's uploads waiting for a decision come first, with Approve and Reject. */}
+            {access.contacts && requestHasDocuments
+              ? requestOnFilesOnly
+                ? anchored('change-request', changeRequestSection)
+                : changeRequestSection
+              : null}
+            {documents.length > 0 ? (
+              anchored('documents', documentsSection)
+            ) : access.contacts && requestHasDocuments ? null : (
+              <Card>
+                <CardContent className="flex flex-col items-center gap-2 py-8 text-center">
+                  <FilesIcon className="size-6 text-muted-foreground" aria-hidden="true" />
+                  <h2 className="text-sm font-medium">No files yet</h2>
+                  <p className="text-sm text-muted-foreground">
+                    Documents uploaded for this lead will appear here.
+                  </p>
+                </CardContent>
+              </Card>
+            )}
+          </TabsContent>
+        ) : null}
+        {access.contacts && visited.has('mail') ? (
           <TabsContent value="mail" hidden={activeTab !== 'mail'} forceMount className="p-4">
             {mailSection}
           </TabsContent>
         ) : null}
-        {access.contacts ? (
+        {access.contacts && visited.has('activity') ? (
           <TabsContent
             value="activity"
             hidden={activeTab !== 'activity'}
@@ -1375,9 +1493,9 @@ export function LeadRecord({
   }
 
   return (
-    <div className="flex flex-col gap-6">
+    <div className="flex flex-col gap-4">
       {header}
-      <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,7fr)_minmax(0,5fr)] [&_[data-slot=card]]:gap-4 [&_[data-slot=card]]:py-5">
+      <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,7fr)_minmax(0,5fr)] [&_[data-slot=card]]:gap-4 [&_[data-slot=card]]:py-5">
         {/* The work gets the wide side; the details sit beside it as one divided card. */}
         {access.contacts ? (
           <div className="flex min-w-0 flex-col gap-4">
@@ -1389,12 +1507,12 @@ export function LeadRecord({
         ) : null}
         <div className={DETAILS_SIDEBAR}>
           {contactSection}
+          {addressSection}
           {identitySection}
           {anchored('documents', documentsSection)}
           {relatedSection}
-          {anchored('order', propertiesSection)}
           {simEmailSection}
-          {sourceSection}
+          {dropdowns}
         </div>
       </div>
     </div>

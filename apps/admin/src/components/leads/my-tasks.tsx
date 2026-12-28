@@ -8,7 +8,7 @@ import {
   type ListWorkspaceTasksResponse,
   type WorkspaceTask,
 } from '@canadian-plans/contracts';
-import { Button, cn, EmptyState } from '@canadian-plans/ui';
+import { Button, cn } from '@canadian-plans/ui';
 import {
   CalendarClockIcon,
   CalendarDaysIcon,
@@ -46,7 +46,9 @@ import { assigneeName } from '../../lib/people';
 import { useLeadWorkspace } from './use-lead-workspace';
 import { useStoredChoice } from './view-preferences';
 import { LoadingSkeleton } from '../crm/loading-skeleton';
-import { PageHeader } from '../page-header';
+import { EmptyState } from '../affect/empty-state-clean';
+import { Kbd } from '../affect/kbd-clean';
+import { Count } from './inbox-controls';
 
 type Scope = 'me' | 'none' | 'all';
 type View = 'list' | 'board';
@@ -67,12 +69,12 @@ const EMPTY_LINES: Record<Scope, string> = {
 const DATE_GROUP_STYLES = {
   overdue: {
     icon: CalendarClockIcon,
-    className: 'bg-rose-500/10 text-rose-800 dark:text-rose-300',
+    className: 'bg-rose-500/5 text-rose-800 dark:text-rose-300',
   },
-  today: { icon: CalendarDaysIcon, className: 'bg-sky-500/10 text-sky-800 dark:text-sky-300' },
+  today: { icon: CalendarDaysIcon, className: 'bg-sky-500/5 text-sky-800 dark:text-sky-300' },
   upcoming: {
     icon: CalendarPlusIcon,
-    className: 'bg-amber-500/10 text-amber-800 dark:text-amber-300',
+    className: 'bg-amber-500/5 text-amber-800 dark:text-amber-300',
   },
   undated: { icon: CalendarOffIcon, className: 'bg-muted/50 text-foreground' },
 } as const;
@@ -89,7 +91,11 @@ function Segmented<T extends string>({
   onChange(next: T): void;
 }) {
   return (
-    <div role="group" aria-label={label} className="inline-flex rounded-md border p-0.5 text-sm">
+    <div
+      role="group"
+      aria-label={label}
+      className="inline-flex flex-wrap items-center gap-0.5 rounded-lg border bg-muted/40 p-0.5 text-xs"
+    >
       {options.map(([option, text]) => (
         <button
           key={option}
@@ -97,8 +103,10 @@ function Segmented<T extends string>({
           aria-pressed={value === option}
           onClick={() => onChange(option)}
           className={cn(
-            'rounded px-2.5 py-1',
-            value === option ? 'bg-muted text-foreground' : 'text-muted-foreground',
+            'rounded-md px-2.5 py-1.5 font-medium',
+            value === option
+              ? 'bg-accent text-accent-foreground'
+              : 'text-muted-foreground hover:bg-muted hover:text-foreground',
           )}
         >
           {text}
@@ -141,7 +149,7 @@ function appendPage(
 }
 
 /**
- * "My tasks": the active (to do and in progress) tasks assigned to the
+ * "My tasks": the unfinished tasks assigned to the
  * viewer on this site, the unassigned ones for picking up work, or the whole
  * team's: tasks on leads and plain tasks (no lead), which this page asks for
  * with `plain: 'include'`. As a list, by due date; as a board (`TasksBoard`),
@@ -473,62 +481,56 @@ export function MyTasks({ workspaceSlug }: { workspaceSlug: string }) {
 
   return (
     <div className="flex flex-col gap-4">
-      <PageHeader
-        title="My tasks"
-        description="Follow-ups on this site’s leads and tasks with no lead, soonest first."
-        actions={
-          <>
-            {canWrite ? (
-              <Button
-                ref={addButton}
-                type="button"
-                size="sm"
-                aria-keyshortcuts="C"
-                onClick={() => openComposer('top')}
-              >
-                <PlusIcon className="size-4" aria-hidden="true" />
-                Add task
-                <kbd
-                  aria-hidden="true"
-                  className="hidden rounded border border-primary-foreground/40 px-1 font-sans text-[10px] sm:inline"
-                >
-                  C
-                </kbd>
-              </Button>
-            ) : null}
-            <Segmented<Scope>
-              label="Whose tasks"
-              value={scope}
-              onChange={setScope}
+      <h1 className="sr-only">My tasks</h1>
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-3">
+        <Segmented<Scope>
+          label="Whose tasks"
+          value={scope}
+          onChange={setScope}
+          options={[
+            ['me', 'Assigned to me'],
+            ['none', 'Unassigned'],
+            ['all', 'Everyone'],
+          ]}
+        />
+        <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
+          {view === 'board' ? (
+            <Segmented<BoardGroupBy>
+              label="Group by"
+              value={groupBy}
+              onChange={setGroupBy}
               options={[
-                ['me', 'Assigned to me'],
-                ['none', 'Unassigned'],
-                ['all', 'Everyone'],
+                ['status', 'Status'],
+                ['date', 'Date'],
               ]}
             />
-            <Segmented<View>
-              label="View"
-              value={view}
-              onChange={setView}
-              options={[
-                ['list', 'List'],
-                ['board', 'Board'],
-              ]}
-            />
-            {view === 'board' ? (
-              <Segmented<BoardGroupBy>
-                label="Group by"
-                value={groupBy}
-                onChange={setGroupBy}
-                options={[
-                  ['status', 'Status'],
-                  ['date', 'Date'],
-                ]}
-              />
-            ) : null}
-          </>
-        }
-      />
+          ) : null}
+          <Segmented<View>
+            label="View"
+            value={view}
+            onChange={setView}
+            options={[
+              ['list', 'List'],
+              ['board', 'Board'],
+            ]}
+          />
+          {canWrite ? (
+            <Button
+              ref={addButton}
+              type="button"
+              size="sm"
+              aria-keyshortcuts="C"
+              onClick={() => openComposer('top')}
+            >
+              <PlusIcon className="size-4" aria-hidden="true" />
+              Add task
+              <span className="hidden sm:inline-flex">
+                <Kbd keys="C" aria-hidden="true" />
+              </span>
+            </Button>
+          ) : null}
+        </div>
+      </div>
 
       {canWrite && composer === 'top' ? composerFor('top') : null}
 
@@ -556,9 +558,7 @@ export function MyTasks({ workspaceSlug }: { workspaceSlug: string }) {
               Your role can read these tasks but not change them.
             </p>
           ) : boardTasks.length > 0 ? (
-            <p className="text-xs text-muted-foreground">
-              Drag cards to move them, or use a card’s menu.
-            </p>
+            <p className="sr-only">Drag cards to move them, or use a card’s menu.</p>
           ) : null}
           {notLoaded > 0 ? (
             <p className="text-sm text-muted-foreground" aria-live="polite">
@@ -568,9 +568,10 @@ export function MyTasks({ workspaceSlug }: { workspaceSlug: string }) {
           {boardTasks.length === 0 ? (
             // Each column keeps its own Add task, so the board's empty state needs none.
             <EmptyState
+              data-slot="empty-state"
               icon={<CircleCheckIcon />}
               title="You’re all caught up"
-              description={EMPTY_LINES[scope]}
+              text={EMPTY_LINES[scope]}
               className="py-4"
             />
           ) : null}
@@ -592,9 +593,10 @@ export function MyTasks({ workspaceSlug }: { workspaceSlug: string }) {
         </>
       ) : list.length === 0 ? (
         <EmptyState
+          data-slot="empty-state"
           icon={<CircleCheckIcon />}
           title="You’re all caught up"
-          description={EMPTY_LINES[scope]}
+          text={EMPTY_LINES[scope]}
           action={
             canWrite ? (
               <Button type="button" size="sm" variant="outline" onClick={() => openComposer('top')}>
@@ -631,8 +633,8 @@ export function MyTasks({ workspaceSlug }: { workspaceSlug: string }) {
                     className="size-3.5 shrink-0 -rotate-90 group-open/task-group:rotate-0"
                   />
                   <GroupIcon aria-hidden="true" className="size-4 shrink-0" />
-                  <h2 className="text-sm font-semibold">{group.label}</h2>
-                  <span className="text-xs font-medium tabular-nums">{entries.length}</span>
+                  <h2 className="text-[13px] font-semibold">{group.label}</h2>
+                  <Count value={entries.length} />
                 </summary>
                 <ul className="divide-y border-t">
                   {entries.map((task) => (

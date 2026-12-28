@@ -3,9 +3,10 @@
 import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import { type ReactNode } from 'react';
-import type { AnalyticsGroup, FunnelStep } from '@canadian-plans/contracts';
+import type { AnalyticsGroup } from '@canadian-plans/contracts';
 import { ChartNoAxesColumnIcon } from 'lucide-react';
 import { Card, CardContent, cn } from '@canadian-plans/ui';
+import './insights.css';
 
 /** The theme's chart colours (`--chart-1..5`), light and dark. */
 export const CHART_COLORS = [
@@ -58,7 +59,8 @@ export function ChartCard({
   drawingIsAccessible?: boolean;
   title: string;
   description: string;
-  summary: { columns: readonly string[]; rows: readonly (readonly (string | number)[])[] };
+  /** The same numbers as a table, for a drawing assistive tech cannot read. */
+  summary?: { columns: readonly string[]; rows: readonly (readonly (string | number)[])[] };
   /** Shown instead of the chart when there is nothing to draw. */
   empty?: string | undefined;
   /** Shown instead of the chart, in place of `empty`, as a full empty state. */
@@ -67,16 +69,19 @@ export function ChartCard({
   children: ReactNode;
 }) {
   return (
-    <Card className={cn('min-w-0 gap-0 py-0', className)}>
-      <figure aria-labelledby={`${id}-title`} className="m-0 flex flex-col">
-        <div className="crm-card-heading flex-wrap justify-between">
+    <Card className={cn('crm-insight-surface crm-insight-panel min-w-0 gap-0 py-0', className)}>
+      <figure aria-labelledby={`${id}-title`} className="m-0 flex flex-col rounded-[inherit]">
+        <div
+          className="crm-card-heading flex-wrap justify-between rounded-t-[inherit]"
+          data-insight-heading
+        >
           <div className="flex min-w-0 flex-1 items-center gap-3">
             <ChartNoAxesColumnIcon
-              className="size-8 shrink-0 rounded-lg border p-2 text-muted-foreground"
+              className="size-8 shrink-0 rounded-lg border bg-card p-[7px] text-primary"
               aria-hidden="true"
             />
             <div className="min-w-0">
-              <h2 id={`${id}-title`} className="text-base font-medium">
+              <h2 id={`${id}-title`} className="text-[15px] font-semibold tracking-tight">
                 {title}
               </h2>
               <p className="text-xs text-muted-foreground">{description}</p>
@@ -86,13 +91,15 @@ export function ChartCard({
         </div>
         <CardContent className="min-w-0 px-5 py-5">
           {emptyState ? (
-            emptyState
+            <div data-insight-empty>{emptyState}</div>
           ) : empty ? (
-            <p className="py-8 text-center text-sm text-muted-foreground">{empty}</p>
+            <p data-insight-empty className="text-sm text-muted-foreground">
+              {empty}
+            </p>
           ) : (
             <div aria-hidden={drawingIsAccessible ? undefined : true}>{children}</div>
           )}
-          {drawingIsAccessible ? null : (
+          {drawingIsAccessible || !summary ? null : (
             <table className="sr-only">
               <caption>{title}</caption>
               <thead>
@@ -137,11 +144,11 @@ export function BarList({
 }) {
   const max = Math.max(1, ...items.map((item) => item.total));
   return (
-    <ul aria-label={label} className="flex flex-col gap-2.5">
+    <ul aria-label={label} className="flex flex-col gap-3">
       {items.map((item) => {
         const body = (
           <>
-            <span className="mb-1 flex items-baseline justify-between gap-3 text-sm">
+            <span className="mb-1 flex items-baseline justify-between gap-3 text-[13px]">
               <span className="min-w-0 truncate">
                 {item.label}
                 {item.detail ? (
@@ -152,7 +159,7 @@ export function BarList({
               </span>
               <span className="font-medium tabular-nums">{numberFormat.format(item.total)}</span>
             </span>
-            <span className="block h-2 overflow-hidden rounded-full bg-muted" aria-hidden="true">
+            <span className="block h-1.5 overflow-hidden rounded-full bg-muted" aria-hidden="true">
               <span
                 className="block h-full rounded-full bg-[var(--chart-1)]"
                 style={{ width: `${(item.total / max) * 100}%` }}
@@ -176,50 +183,6 @@ export function BarList({
         );
       })}
     </ul>
-  );
-}
-
-/** The funnel: each step's leads and the share that reached it from the step before. */
-export function Funnel({
-  steps,
-  stageLabel,
-  hrefOf,
-}: {
-  steps: readonly FunnelStep[];
-  stageLabel: (stage: string) => string;
-  hrefOf: (stage: string) => string;
-}) {
-  const max = Math.max(1, steps[0]?.reached ?? 0);
-  return (
-    <ol aria-label="Funnel by stage" className="flex flex-col gap-2">
-      {steps.map((step, index) => (
-        <li key={step.stage}>
-          <Link
-            href={hrefOf(step.stage)}
-            className="group grid grid-cols-[minmax(0,7rem)_minmax(0,1fr)_auto] items-center gap-3 rounded-md p-1 text-sm transition-colors hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring sm:grid-cols-[minmax(0,9rem)_minmax(0,1fr)_auto]"
-          >
-            <span className="truncate text-muted-foreground">{stageLabel(step.stage)}</span>
-            <span className="block h-6 overflow-hidden rounded bg-muted" aria-hidden="true">
-              <span
-                className="block h-full rounded"
-                style={{
-                  width: `${(step.reached / max) * 100}%`,
-                  background: color(index),
-                }}
-              />
-            </span>
-            <span className="text-right tabular-nums">
-              <span className="font-medium">{numberFormat.format(step.reached)}</span>
-              {step.conversion !== null ? (
-                <span className="ml-2 text-xs text-muted-foreground">
-                  {percentFormat.format(step.conversion)}
-                </span>
-              ) : null}
-            </span>
-          </Link>
-        </li>
-      ))}
-    </ol>
   );
 }
 
@@ -254,7 +217,11 @@ const DonutDrawing = dynamic(() => loadDrawings().then((module) => module.DonutD
 });
 
 /** Parts of a whole as a donut (eSIM vs physical, internet vs mobility), its legend beside it. */
-export function Donut({ data }: { data: readonly { label: string; total: number }[] }) {
+export function Donut({
+  data,
+}: {
+  data: readonly { label: string; total: number; color?: string }[];
+}) {
   const total = data.reduce((sum, entry) => sum + entry.total, 0);
   return (
     <div className="flex flex-wrap items-center gap-6">
@@ -262,7 +229,10 @@ export function Donut({ data }: { data: readonly { label: string; total: number 
       <ul className="flex min-w-0 flex-col gap-2 text-sm">
         {data.map((entry, index) => (
           <li key={entry.label} className="flex items-center gap-2">
-            <span className="size-2.5 rounded-sm" style={{ background: color(index) }} />
+            <span
+              className="size-2.5 rounded-sm"
+              style={{ background: entry.color ?? color(index) }}
+            />
             <span className="text-muted-foreground">{entry.label}</span>
             <span className="font-medium tabular-nums">{numberFormat.format(entry.total)}</span>
             <span className="text-xs text-muted-foreground tabular-nums">

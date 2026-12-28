@@ -2,7 +2,7 @@ import { Router, type Request, type Response } from 'express';
 import {
   allowedStageMoves,
   areValidLeadColumns,
-  areValidLeadPropertyFilters,
+  areValidLeadListFilters,
   isValidLeadSort,
   parseLeadSort,
   createLeadNoteRequestSchema,
@@ -159,7 +159,7 @@ export function createStaffLeadRoutes(context: StaffRouteContext): Router {
       const catalog = await siteCatalog(req, workspaceId, actor.actorId);
       if (
         (filters.where !== undefined &&
-          !areValidLeadPropertyFilters(filters.where, filters.type, catalog)) ||
+          !areValidLeadListFilters(filters.where, filters.type, catalog)) ||
         (filters.sort !== undefined && !isValidLeadSort(filters.sort, filters.type, catalog)) ||
         (filters.columns !== undefined &&
           !areValidLeadColumns(filters.columns, filters.type, catalog))
@@ -235,6 +235,7 @@ export function createStaffLeadRoutes(context: StaffRouteContext): Router {
         workspaceId: workspaceId.data,
         actorId: actor.actorId,
         dueBy: query.data.dueBy,
+        usedProperties: query.data.usedProperties === '1',
       });
       res.json({
         ...summary,
@@ -304,7 +305,7 @@ export function createStaffLeadRoutes(context: StaffRouteContext): Router {
       const catalog = await siteCatalog(req, workspaceId, actor.actorId);
       if (
         filters.where !== undefined &&
-        !areValidLeadPropertyFilters(filters.where, filters.type, catalog)
+        !areValidLeadListFilters(filters.where, filters.type, catalog)
       ) {
         sendStaffAuthError(res, req.id, 'invalid_request', 400);
         return;
@@ -368,20 +369,28 @@ export function createStaffLeadRoutes(context: StaffRouteContext): Router {
       }
       const store = leadWork(req, res);
       if (!store) return;
-      // Whether the site can send mail and its catalogue are independent
-      // reads, each its own transaction: asked together, before the lead.
+      // Whether the site can send mail and the lead are independent reads,
+      // each its own transaction: asked together, as the database is far away.
       const mayEmail = decideAccess(decision.access, 'lead.manage').allowed;
-      const [emailAvailable, catalog] = await Promise.all([
+      const leadAccess = leadAccessOf(decision.access);
+      const [emailAvailable, result] = await Promise.all([
         mayEmail
           ? (dependencies.customerEmail?.available({
               workspaceId: params.workspaceId,
               actorId: actor.actorId,
             }) ?? false)
           : false,
-        siteCatalog(req, params.workspaceId, actor.actorId),
+        // Form details, notes and tasks carry personal details as freely as
+        // the contact fields do, so they travel only with contact visibility.
+        store.getLead({
+          workspaceId: params.workspaceId,
+          actorId: actor.actorId,
+          leadId: params.id,
+          includeWork: leadAccess.contacts,
+        }),
       ]);
       const access = {
-        ...leadAccessOf(decision.access),
+        ...leadAccess,
         emailCustomer: mayEmail && emailAvailable,
         emailReplies: replyAddressing?.enabledFor(params.workspaceId) ?? false,
         downloadDocuments: decideAccess(decision.access, 'document.download').allowed,
@@ -389,15 +398,6 @@ export function createStaffLeadRoutes(context: StaffRouteContext): Router {
         overrideDocuments: decideAccess(decision.access, 'order.override').allowed,
         decideChanges: decideAccess(decision.access, 'lead.manage').allowed,
       };
-      // Form details, notes and tasks carry personal details as freely as
-      // the contact fields do, so they travel only with contact visibility.
-      const result = await store.getLead({
-        workspaceId: params.workspaceId,
-        actorId: actor.actorId,
-        leadId: params.id,
-        includeWork: access.contacts,
-        catalog,
-      });
       if (!result) {
         sendDomainError(res, req.id, 'lead_not_found', 404);
         return;
@@ -438,7 +438,7 @@ export function createStaffLeadRoutes(context: StaffRouteContext): Router {
         sendStaffAuthError(res, req.id, denyReasonOf(decision), 403);
         return;
       }
-      // Only the owner and Orders members may move an order on without its
+      // Only the owner and managers may move an order on without its
       // documents approved; refused before the store is asked.
       if (
         body.data.documentsOverrideReason !== undefined &&
@@ -563,7 +563,7 @@ export function createStaffLeadRoutes(context: StaffRouteContext): Router {
       const params = uuidParams(req, res, 'leadId');
       if (!params) return;
       try {
-        const { actor, decision } = await decide(req, params.workspaceId, 'lead.manage');
+        const { actor, decision } = await decide(req, params.workspaceId, 'lead.archive');
         if (!decision.allowed) {
           sendStaffAuthError(res, req.id, denyReasonOf(decision), 403);
           return;
@@ -623,7 +623,7 @@ export function createStaffLeadRoutes(context: StaffRouteContext): Router {
     }
   });
 
-  // An owner opening a customer's SIN for the credit check. Audited in the
+  // Staff opening a customer's SIN for the credit check. Audited in the
   // transaction that reads it, and never cached anywhere on the way back.
   router.post(
     '/workspaces/:workspaceId/leads/:leadId/identities/:identityId/reveal',

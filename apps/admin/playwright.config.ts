@@ -7,10 +7,13 @@ export default defineConfig({
   // The lead journeys need the backend harness and the e2e build; they run
   // from playwright.leads.config.ts (pnpm --filter admin test:e2e:leads).
   testIgnore: [
+    'central-admin.spec.ts',
+    'staff-profile.spec.ts',
     'leads.spec.ts',
     'ai-assistant.spec.ts',
     'ai-chat.spec.ts',
     'automation-builder.spec.ts',
+    'connected-apps.spec.ts',
     // Last on purpose (zz-): its leads must not change the counts the others assert.
     'zz-ai-wide-cards.spec.ts',
   ],

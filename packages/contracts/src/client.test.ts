@@ -58,6 +58,21 @@ function harness(status: number, body: unknown) {
   return { client, calls };
 }
 
+it('requests central access without submitting a role or workspace', async () => {
+  const session = { capabilities: { centralAccess: true }, requestId: UUID };
+  const { client, calls } = harness(200, session);
+  await expect(client.staff.centralSession()).resolves.toEqual(session);
+  expect(calls[0]?.method).toBe('GET');
+  expect(calls[0]?.url).toBe('https://api.example.test/api/v1/staff/central/session');
+  expect(calls[0]?.headers.get('authorization')).toBe('Bearer cpsk_test');
+  expect(calls[0]?.body).toBeUndefined();
+});
+
+it('rejects a success response without an affirmative central grant', async () => {
+  const { client } = harness(200, { capabilities: { centralAccess: false }, requestId: UUID });
+  await expect(client.staff.centralSession()).rejects.toThrow();
+});
+
 const leadCreateBody = {
   leadType: 'sim_order',
   contact: { email: 'a@b.co' },
@@ -703,6 +718,28 @@ describe('source report client method', () => {
   });
 });
 
+describe('createBackendClient leads summary', () => {
+  // The client names each query parameter itself, so one it forgets is never sent.
+  it('sends the day follow-ups are due by and asks for the properties in use', async () => {
+    const response = {
+      types: [{ leadType: 'internet', total: 2, followUpsDue: 1, usedProperties: ['city'] }],
+      archived: 0,
+      trash: 0,
+      access: { contacts: true, manage: true },
+      requestId: UUID,
+    };
+    const { client, calls } = harness(200, response);
+    const summary = await client.staff.leadsSummary(UUID, {
+      dueBy: '2026-12-23',
+      usedProperties: '1',
+    });
+    expect(calls[0]?.url).toBe(
+      `https://api.example.test/api/v1/staff/workspaces/${UUID}/leads/summary?dueBy=2026-12-23&usedProperties=1`,
+    );
+    expect(summary.types[0]?.usedProperties).toEqual(['city']);
+  });
+});
+
 describe('createBackendClient automation flows and site-made templates', () => {
   const FLOW = 'flow_abcdefghij012345';
   const AT = '2026-10-31T12:00:00.000Z';
@@ -766,6 +803,22 @@ describe('createBackendClient automation flows and site-made templates', () => {
     requestId: UUID,
   };
 
+  const connectionBody = {
+    name: 'Zapier',
+    format: 'json',
+    url: 'https://hooks.example.com/abc',
+    auth: 'none',
+    headerName: null,
+  } as const;
+  const connection = {
+    ...connectionBody,
+    id: UUID,
+    hasSecret: false,
+    lastSentAt: null,
+    lastErrorCode: null,
+    lastErrorAt: null,
+  };
+
   it('issues each flow method on its path', async () => {
     const cases: [
       (client: BackendClient) => Promise<unknown>,
@@ -789,6 +842,46 @@ describe('createBackendClient automation flows and site-made templates', () => {
         catalog,
         'GET',
         '/automations/catalog',
+        undefined,
+      ],
+      [
+        (c) => c.staff.listAutomationConnections(UUID),
+        200,
+        { connections: [connection], requestId: UUID },
+        'GET',
+        '/automation-connections',
+        undefined,
+      ],
+      [
+        (c) => c.staff.createAutomationConnection(UUID, connectionBody),
+        201,
+        { connection, requestId: UUID },
+        'POST',
+        '/automation-connections',
+        connectionBody,
+      ],
+      [
+        (c) => c.staff.updateAutomationConnection(UUID, UUID, connectionBody),
+        200,
+        { connection, requestId: UUID },
+        'PUT',
+        `/automation-connections/${UUID}`,
+        connectionBody,
+      ],
+      [
+        (c) => c.staff.archiveAutomationConnection(UUID, UUID),
+        200,
+        { archived: true, requestId: UUID },
+        'POST',
+        `/automation-connections/${UUID}/archive`,
+        undefined,
+      ],
+      [
+        (c) => c.staff.testAutomationConnection(UUID, UUID),
+        200,
+        { delivered: false, errorCode: 'http_401', requestId: UUID },
+        'POST',
+        `/automation-connections/${UUID}/test`,
         undefined,
       ],
       [

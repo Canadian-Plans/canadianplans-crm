@@ -131,6 +131,19 @@ const mobilityPayload = (firstName: string, lastName: string) => ({
   postalCode: 'T5J 0N3',
 });
 
+/** Without a photo the admin asks the owner for one before it opens any page. */
+async function setOwnerPhoto(admin: postgres.Sql, present: boolean): Promise<void> {
+  if (present)
+    await admin`
+      insert into app.staff_photos (actor_id, photo_data) values (${OWNER_ID}, ${SAMPLE_PHOTO})
+      on conflict (actor_id) do update set photo_data = excluded.photo_data
+    `;
+  else await admin`delete from app.staff_photos where actor_id = ${OWNER_ID}`;
+}
+
+const SAMPLE_PHOTO =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
 async function seed(): Promise<void> {
   let nadiaLeadId: string | undefined;
   const admin = postgres(ADMIN_URL ?? '', { max: 1, prepare: false, ssl: false });
@@ -166,6 +179,11 @@ async function seed(): Promise<void> {
       join app.roles r on r.workspace_id = m.workspace_id
         and r.name = case when m.user_id = ${OWNER_ID} then 'owner'::app.role_name else 'leads'::app.role_name end
       where m.workspace_id in (${WORKSPACE_ID}, ${SIM_WORKSPACE_ID})
+    `;
+    await setOwnerPhoto(admin, true);
+    await admin`
+      insert into app.staff_photos (actor_id, photo_data) values (${COLLEAGUE_ID}, ${SAMPLE_PHOTO})
+      on conflict (actor_id) do nothing
     `;
   } finally {
     await admin.end();
@@ -938,6 +956,25 @@ harness.post('/__e2e/colleague-role', express.json(), async (req, res) => {
   `;
   res.json({ role: role.data.role });
 });
+// Fixed test identities only. This endpoint lives outside the production app.
+harness.post('/__e2e/central-grant', express.json(), async (req, res) => {
+  const grant = z.object({ enabled: z.boolean() }).strict().safeParse(req.body);
+  if (!grant.success) return res.sendStatus(400);
+  await roles`
+    select app.set_central_admin_grant(
+      ${OWNER_ID}, '20000000-0000-4000-8000-0000000e2eff', gen_random_uuid(), ${grant.data.enabled}
+    )
+  `;
+  return res.sendStatus(204);
+});
+
+harness.post('/__e2e/owner-photo', express.json(), async (req, res) => {
+  const photo = z.object({ present: z.boolean() }).strict().safeParse(req.body);
+  if (!photo.success) return res.sendStatus(400);
+  await setOwnerPhoto(roles, photo.data.present);
+  return res.sendStatus(204);
+});
+
 harness.use(app);
 harness.listen(PORT, '127.0.0.1', () => {
   process.stdout.write(`e2e harness listening on http://127.0.0.1:${PORT}\n`);

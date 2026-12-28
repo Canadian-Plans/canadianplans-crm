@@ -32,7 +32,9 @@ import {
   type SubmittedFrom,
 } from '@canadian-plans/contracts';
 
-import { fireFlows, runQueuedStarts } from '../automations/engine.js';
+import { emitAppEvent } from '../apps/emit.js';
+import { fireFlows, readLiveFlows, runQueuedStarts } from '../automations/engine.js';
+import type { BackgroundWork } from '../background-work.js';
 import { writeTimers } from '../automations/timers.js';
 import {
   customerEmailEnvironmentFromEnv,
@@ -493,6 +495,11 @@ export class DatabaseLeadStore implements LeadStore {
     private readonly database: LeadDatabase = defaultLeadDatabase,
     /** What customer mail needs from the deployment: the provider, the hash secret, fallback senders. */
     private readonly emailEnvironment: CustomerEmailEnvironment = customerEmailEnvironmentFromEnv(),
+    /**
+     * Where a submit's flows run. Given, the submit answers without waiting for
+     * them (the website's customer is waiting); absent, it waits.
+     */
+    private readonly background?: BackgroundWork,
   ) {}
 
   /**
@@ -515,30 +522,47 @@ export class DatabaseLeadStore implements LeadStore {
     const occurrence = moved?.id ?? 'submitted:stage';
     // The time triggers' clocks the submission starts: after it, and the stay in its stage.
     const timers = { workspaceId: input.workspaceId, leadId: lead.id, leadType: lead.leadType };
-    await writeTimers(tx, { ...timers, event: { kind: 'submitted', at } });
-    await writeTimers(tx, {
-      ...timers,
-      event: { kind: 'stage_entered', stage: lead.stage, occurrence, at },
+    await emitAppEvent(tx, input.workspaceId, {
+      event: 'lead.created',
+      leadId: lead.id,
+      // The lead itself: a lead is submitted once.
+      eventId: lead.id,
+      at,
+      by: { kind: 'customer', name: null },
     });
+    // Read once for the timers and the events: each read is a round trip the customer waits for.
+    const flows = await readLiveFlows(tx, input.workspaceId);
+    if (flows.length === 0) return;
+    await writeTimers(tx, { ...timers, event: { kind: 'submitted', at } }, flows);
+    await writeTimers(
+      tx,
+      { ...timers, event: { kind: 'stage_entered', stage: lead.stage, occurrence, at } },
+      flows,
+    );
     // ENG-5: the runs are queued here and run after the submit commits.
-    await fireFlows(tx, { ...input, environment: this.emailEnvironment, queued }, [
-      {
-        ...base,
-        kind: 'lead_submitted',
-        occurrence: 'submitted',
-        chain: [],
-        parentRunId: null,
-        at,
-      },
-      {
-        ...base,
-        kind: 'stage_entered',
-        occurrence,
-        chain: [],
-        parentRunId: null,
-        at,
-      },
-    ]);
+    await fireFlows(
+      tx,
+      { ...input, environment: this.emailEnvironment, queued },
+      [
+        {
+          ...base,
+          kind: 'lead_submitted',
+          occurrence: 'submitted',
+          chain: [],
+          parentRunId: null,
+          at,
+        },
+        {
+          ...base,
+          kind: 'stage_entered',
+          occurrence,
+          chain: [],
+          parentRunId: null,
+          at,
+        },
+      ],
+      flows,
+    );
   }
 
   async readLead(
@@ -611,22 +635,29 @@ export class DatabaseLeadStore implements LeadStore {
     }
   }
 
-  /** ENG-5: the submit's flows, after it committed; the tick runs any left behind. */
+  /**
+   * ENG-5: the submit's flows, after it committed; the tick runs any left
+   * behind. With `background` the submit does not wait for them.
+   */
   private async runSubmitFlows(
     input: { workspaceId: string; actorId: string; requestId: string },
     queued: readonly string[],
   ): Promise<void> {
     if (queued.length === 0) return;
-    await runQueuedStarts(
-      this.database,
-      {
-        workspaceId: input.workspaceId,
-        actorId: input.actorId,
-        requestId: input.requestId,
-        environment: this.emailEnvironment,
-      },
-      queued,
-    );
+    const run = async (): Promise<void> => {
+      await runQueuedStarts(
+        this.database,
+        {
+          workspaceId: input.workspaceId,
+          actorId: input.actorId,
+          requestId: input.requestId,
+          environment: this.emailEnvironment,
+        },
+        queued,
+      );
+    };
+    if (this.background) this.background.run(run);
+    else await run();
   }
 
   private async createLeadInTransaction(input: CreateLeadInput): Promise<CreateLeadResult> {

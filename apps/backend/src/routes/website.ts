@@ -36,7 +36,9 @@ import { isConnectionLevelError, logRequestError } from '../http/logger.js';
 import {
   idempotencyKeyHash,
   IdempotencyError,
+  leadKeyPolicy,
   requestFingerprint,
+  receiptRequestFingerprint,
   withoutSubmittedFrom,
   type IdempotencyInput,
 } from '../leads/idempotency.js';
@@ -46,6 +48,7 @@ import {
   type IdentityStore,
   type RecordIdentityOutcome,
 } from '../leads/identity-store.js';
+import { backgroundWork } from '../background-work.js';
 import {
   DatabaseLeadStore,
   ExternalRefTakenError,
@@ -155,7 +158,8 @@ export function createDefaultWebsiteRouteDependencies(): WebsiteRouteDependencie
           ? () => true
           : (req, action) => verifiers.get(action)?.(req.get('x-turnstile-token')) ?? false,
     },
-    leads: { store: new DatabaseLeadStore() },
+    // The customer's answer does not wait for the automations their order starts.
+    leads: { store: new DatabaseLeadStore(undefined, undefined, backgroundWork) },
     orderLinkSecret: loadTrackingSecret(),
     plans: { store: new DatabasePlanStore() },
     hiring: { store: new DatabaseHiringStore({ email: customerEmailEnvironmentFromEnv() }) },
@@ -182,7 +186,7 @@ function documentsDependencies(): Pick<WebsiteRouteDependencies, 'documents'> {
  * Each failure is logged with scrubbed identifiers only.
  */
 export function failRequest(req: Request, res: Response, route: string, error: unknown): void {
-  const workspaceId = req.websiteContext?.workspaceId;
+  const workspaceId = req.websiteContext?.workspaceId ?? req.appContext?.workspaceId;
   if (isConnectionLevelError(error)) {
     logRequestError({
       requestId: req.id,
@@ -264,13 +268,49 @@ export function createWebsiteRouter(dependencies: WebsiteRouteDependencies): Rou
         sendDomainError(res, req.id, 'validation_error', 400, { field: IDEMPOTENCY_KEY_HEADER });
         return;
       }
+      if (key.keyHash === undefined) {
+        // GCS-133: one stable submission id per website lead. Until every site
+        // sends one, `optional` names the credential that did not (never the
+        // lead); `required` refuses before anything is written.
+        if (leadKeyPolicy() === 'required') {
+          sendDomainError(res, req.id, 'validation_error', 400, { field: IDEMPOTENCY_KEY_HEADER });
+          return;
+        }
+        console.warn(
+          JSON.stringify({
+            event: 'lead_submission_without_key',
+            credentialId: websiteContext(req).credentialId,
+            requestId: req.id,
+          }),
+        );
+      }
+      // CanadaWide's fallback receives the serialized request's digest while
+      // CRM intake is unavailable. Keep this contract on a separate key prefix
+      // to preserve fingerprints created by existing clients.
+      const receiptKey = req.get(IDEMPOTENCY_KEY_HEADER)?.startsWith('cw-receipt:') === true;
+      if (
+        receiptKey &&
+        (body.data.leadId === undefined ||
+          (body.data.leadType !== 'internet' && body.data.leadType !== 'mobility') ||
+          !body.data.submit ||
+          req.get(IDEMPOTENCY_KEY_HEADER) !== `cw-receipt:${body.data.leadId}`)
+      ) {
+        sendDomainError(res, req.id, 'validation_error', 400, { field: IDEMPOTENCY_KEY_HEADER });
+        return;
+      }
       const idempotency: IdempotencyInput | undefined =
         key.keyHash === undefined
           ? undefined
-          : {
-              keyHash: key.keyHash,
-              fingerprint: requestFingerprint(withoutSubmittedFrom(body.data)),
-            };
+          : receiptKey
+            ? {
+                keyHash: key.keyHash,
+                fingerprint: receiptRequestFingerprint(req.body),
+                preserveClaim: true,
+              }
+            : {
+                keyHash: key.keyHash,
+                fingerprint: requestFingerprint(withoutSubmittedFrom(body.data)),
+              };
 
       // The registry decides what a lead of this type must carry. The detail
       // names the refused part only, never a submitted value.

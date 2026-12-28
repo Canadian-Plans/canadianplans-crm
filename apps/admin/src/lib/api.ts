@@ -10,7 +10,7 @@ import type {
   AiAutomationSaveResponse,
   AiAutomationSimulation,
 } from '@canadian-plans/contracts';
-import type { StaffRoleName } from '@canadian-plans/types';
+import type { AssignableStaffRoleName } from '@canadian-plans/types';
 import type { AiAutomationSimulateRequest } from '@canadian-plans/contracts';
 import type {
   AiAttachmentLinkResponse,
@@ -40,6 +40,11 @@ import {
   type AiStreamPart,
   type AutomationKey,
   type ActivateFlowRequest,
+  type ArchiveConnectionResponse,
+  type ConnectionResponse,
+  type ListConnectionsResponse,
+  type SaveConnectionRequest,
+  type TestConnectionResponse,
   type CreateEmailTemplateRequest,
   type CreateFlowRequest,
   type FlowCatalogResponse,
@@ -68,6 +73,8 @@ import {
   type PreviewEmailTemplateResponse,
   type SendTestEmailResponse,
   type UpdateEmailSettingsRequestInput,
+  type UpdateSiteBrandingRequestInput,
+  type SiteBrandingResponse,
   type UpdateEmailTemplateRequest,
   type DeletePropertyResponse,
   type ListPlansQueryInput,
@@ -114,9 +121,19 @@ import {
   type ListWorkspaceTasksQuery,
   type ListWorkspaceTasksResponse,
   type UpdateLeadTaskRequest,
+  type ListStaffPhotosResponse,
+  type UpdateStaffProfileRequest,
   type UpdateStaffProfileResponse,
   type UpdateWorkspaceLeadRequest,
   type UpdateWorkspaceLeadResponse,
+  type AppKeyResponse,
+  type AppSubscriptionResponse,
+  type ConnectedAppOptionsResponse,
+  type ConnectedAppsResponse,
+  type ListAppMessagesResponse,
+  type CreateAppKeyRequest,
+  type CreateAppKeyResponse,
+  type SaveAppSubscriptionRequest,
   type CreateServiceCredentialRequest,
   type CreateServiceCredentialResponse,
   type HealthResponse,
@@ -146,9 +163,20 @@ import {
 } from '@canadian-plans/contracts';
 
 import { trackedFetch } from './activity';
+import { clearPrefetchedLead, prefetchLead, takePrefetchedLead } from './lead-prefetch';
+import {
+  clearReferenceReads,
+  membersInFlight,
+  plansInFlight,
+  propertiesInFlight,
+} from './reference-reads';
 
-const API_BASE_URL =
-  process.env['NEXT_PUBLIC_API_BASE_URL'] ?? process.env['API_BASE_URL'] ?? 'http://localhost:4000';
+export const API_BASE_URL =
+  process.env.NEXT_PUBLIC_DEPLOYMENT_ENV === 'preview' && typeof window !== 'undefined'
+    ? window.location.origin
+    : (process.env['NEXT_PUBLIC_API_BASE_URL'] ??
+      process.env['API_BASE_URL'] ??
+      'http://localhost:4000');
 
 /**
  * Admin's staff-facing calls. Every request goes through the one typed client
@@ -160,7 +188,8 @@ export { BackendError };
 
 function client(accessToken: string, options: { quiet?: boolean } = {}) {
   // trackedFetch drives the top loading bar (components/top-loading-bar.tsx).
-  // A quiet client leaves the bar alone: Ask AI shows its own "thinking" line.
+  // A quiet client leaves the bar alone: Ask AI shows its own "thinking" line,
+  // and nobody waits for a read ahead of a click or for a lead marked opened.
   return createBackendClient({
     baseUrl: API_BASE_URL,
     credential: accessToken,
@@ -191,23 +220,13 @@ export async function getStaffWorkspaceAccess(
   return client(accessToken).staff.workspaceAccess(workspaceId);
 }
 
-/**
- * The member lists being fetched right now, by token and site. The sidebar
- * and the page under it each ask for the site's members as they mount; while
- * one request is on its way the others wait for it instead of sending their
- * own. Nothing is kept once it answers, so a later call always asks again.
- */
-const membersInFlight = new Map<string, Promise<ListAssignableMembersResponse>>();
-
-/**
- * After a change to who the members are or what they are called: a list asked
- * for from now on must not be answered by a request sent before the change.
- */
-async function thenForgetMembersInFlight<T>(change: Promise<T>): Promise<T> {
+/** A write can change roster access, property options or plans. */
+async function afterReferenceChange<T>(change: Promise<T>): Promise<T> {
   try {
     return await change;
   } finally {
-    membersInFlight.clear();
+    // Plan edits also change the options in property catalogues.
+    clearReferenceReads();
   }
 }
 
@@ -216,7 +235,7 @@ export async function inviteStaff(
   workspaceId: string,
   input: InviteStaffRequest,
 ): Promise<InviteStaffResponse> {
-  return thenForgetMembersInFlight(client(accessToken).staff.invite(workspaceId, input));
+  return afterReferenceChange(client(accessToken).staff.invite(workspaceId, input));
 }
 
 export async function revokeStaff(
@@ -224,7 +243,7 @@ export async function revokeStaff(
   workspaceId: string,
   membershipId: string,
 ): Promise<RevokeStaffResponse> {
-  return thenForgetMembersInFlight(
+  return afterReferenceChange(
     client(accessToken).staff.revokeMembership(workspaceId, membershipId),
   );
 }
@@ -234,9 +253,9 @@ export async function setMemberRoles(
   accessToken: string,
   workspaceId: string,
   membershipId: string,
-  roles: readonly StaffRoleName[],
+  roles: readonly AssignableStaffRoleName[],
 ): Promise<SetMemberRolesResponse> {
-  return thenForgetMembersInFlight(
+  return afterReferenceChange(
     client(accessToken).staff.setMemberRoles(workspaceId, membershipId, { roles: [...roles] }),
   );
 }
@@ -245,16 +264,9 @@ export async function listWorkspaceMembers(
   accessToken: string,
   workspaceId: string,
 ): Promise<ListAssignableMembersResponse> {
-  const key = `${accessToken}\n${workspaceId}`;
-  const sent = membersInFlight.get(key);
-  if (sent) return sent;
-  const request = client(accessToken)
-    .staff.listMembers(workspaceId)
-    .finally(() => {
-      if (membersInFlight.get(key) === request) membersInFlight.delete(key);
-    });
-  membersInFlight.set(key, request);
-  return request;
+  return membersInFlight.read(accessToken, workspaceId, null, () =>
+    client(accessToken).staff.listMembers(workspaceId),
+  );
 }
 
 export async function listServiceCredentials(
@@ -468,12 +480,26 @@ export async function getLeadBoard(
   return client(accessToken).staff.leadBoard(workspaceId, query);
 }
 
+/** The session is part of the key: another sign-in never sees what this one read. */
+const leadKey = (accessToken: string, workspaceId: string, leadId: string) =>
+  [accessToken, workspaceId, leadId].join(' ');
+
+/** Reads a lead before it is clicked, for the next `getStaffLead` to use. */
+export function prefetchStaffLead(accessToken: string, workspaceId: string, leadId: string): void {
+  prefetchLead(leadKey(accessToken, workspaceId, leadId), () =>
+    client(accessToken, { quiet: true }).staff.getLead(workspaceId, leadId),
+  );
+}
+
+/** The lead page: as just read ahead of the click (lead-prefetch.ts), else read now. */
 export async function getStaffLead(
   accessToken: string,
   workspaceId: string,
   leadId: string,
 ): Promise<GetWorkspaceLeadResponse> {
-  return client(accessToken).staff.getLead(workspaceId, leadId);
+  return takePrefetchedLead(leadKey(accessToken, workspaceId, leadId), () =>
+    client(accessToken).staff.getLead(workspaceId, leadId),
+  );
 }
 
 export async function updateStaffLead(
@@ -482,7 +508,11 @@ export async function updateStaffLead(
   leadId: string,
   body: UpdateWorkspaceLeadRequest,
 ): Promise<UpdateWorkspaceLeadResponse> {
-  return client(accessToken).staff.updateLead(workspaceId, leadId, body);
+  try {
+    return await client(accessToken).staff.updateLead(workspaceId, leadId, body);
+  } finally {
+    clearPrefetchedLead();
+  }
 }
 
 /** Queues a mail to the lead's customer (a SIM order's number, or a message staff wrote), sent within a minute. */
@@ -501,7 +531,7 @@ export async function markLeadOpened(
   workspaceId: string,
   leadId: string,
 ): Promise<MarkLeadOpenedResponse> {
-  return client(accessToken).staff.markLeadOpened(workspaceId, leadId);
+  return client(accessToken, { quiet: true }).staff.markLeadOpened(workspaceId, leadId);
 }
 
 /** Moves the lead to the archive (`POST …/archive`) or back (`POST …/restore`); both idempotent. */
@@ -512,7 +542,13 @@ export async function setLeadArchived(
   archived: boolean,
 ): Promise<LeadTrashResponse> {
   const staff = client(accessToken).staff;
-  return archived ? staff.archiveLead(workspaceId, leadId) : staff.restoreLead(workspaceId, leadId);
+  try {
+    return await (archived
+      ? staff.archiveLead(workspaceId, leadId)
+      : staff.restoreLead(workspaceId, leadId));
+  } finally {
+    clearPrefetchedLead();
+  }
 }
 
 export async function addLeadNote(
@@ -585,9 +621,13 @@ export async function resendInvitation(
 
 export async function updateStaffProfile(
   accessToken: string,
-  displayName: string,
+  profile: UpdateStaffProfileRequest,
 ): Promise<UpdateStaffProfileResponse> {
-  return thenForgetMembersInFlight(client(accessToken).staff.updateProfile({ displayName }));
+  return afterReferenceChange(client(accessToken).staff.updateProfile(profile));
+}
+
+export async function listStaffPhotos(accessToken: string): Promise<ListStaffPhotosResponse> {
+  return client(accessToken).staff.listPhotos();
 }
 
 export async function listWorkspaceJobs(
@@ -624,7 +664,9 @@ export async function getPropertyModel(
   workspaceId: string,
   object?: PropertyObject,
 ): Promise<PropertyModelResponse> {
-  return client(accessToken).staff.getPropertyModel(workspaceId, objectQuery(object));
+  return propertiesInFlight.read(accessToken, workspaceId, object ?? 'lead', () =>
+    client(accessToken).staff.getPropertyModel(workspaceId, objectQuery(object)),
+  );
 }
 
 export async function createProperty(
@@ -633,7 +675,9 @@ export async function createProperty(
   body: Parameters<StaffClient['createProperty']>[1],
   object?: PropertyObject,
 ): Promise<PropertyResponse> {
-  return client(accessToken).staff.createProperty(workspaceId, body, objectQuery(object));
+  return afterReferenceChange(
+    client(accessToken).staff.createProperty(workspaceId, body, objectQuery(object)),
+  );
 }
 
 export async function updateProperty(
@@ -643,7 +687,9 @@ export async function updateProperty(
   body: UpdateProperty,
   object?: PropertyObject,
 ): Promise<PropertyResponse> {
-  return client(accessToken).staff.updateProperty(workspaceId, key, body, objectQuery(object));
+  return afterReferenceChange(
+    client(accessToken).staff.updateProperty(workspaceId, key, body, objectQuery(object)),
+  );
 }
 
 export async function deleteProperty(
@@ -652,7 +698,9 @@ export async function deleteProperty(
   key: string,
   object?: PropertyObject,
 ): Promise<DeletePropertyResponse> {
-  return client(accessToken).staff.deleteProperty(workspaceId, key, objectQuery(object));
+  return afterReferenceChange(
+    client(accessToken).staff.deleteProperty(workspaceId, key, objectQuery(object)),
+  );
 }
 
 export async function savePropertyLayout(
@@ -662,11 +710,8 @@ export async function savePropertyLayout(
   body: SavePropertyLayoutRequest,
   object?: PropertyObject,
 ): Promise<PropertyLayoutResponse> {
-  return client(accessToken).staff.savePropertyLayout(
-    workspaceId,
-    leadType,
-    body,
-    objectQuery(object),
+  return afterReferenceChange(
+    client(accessToken).staff.savePropertyLayout(workspaceId, leadType, body, objectQuery(object)),
   );
 }
 
@@ -678,7 +723,9 @@ export async function listPlans(
   workspaceId: string,
   query?: ListPlansQueryInput,
 ): Promise<ListPlansResponse> {
-  return client(accessToken).staff.listPlans(workspaceId, query);
+  return plansInFlight.read(accessToken, workspaceId, query, () =>
+    client(accessToken).staff.listPlans(workspaceId, query),
+  );
 }
 
 export async function createPlan(
@@ -686,7 +733,7 @@ export async function createPlan(
   workspaceId: string,
   body: CreatePlanRequestInput,
 ): Promise<PlanResponse> {
-  return client(accessToken).staff.createPlan(workspaceId, body);
+  return afterReferenceChange(client(accessToken).staff.createPlan(workspaceId, body));
 }
 
 export async function updatePlan(
@@ -695,7 +742,7 @@ export async function updatePlan(
   planId: string,
   body: UpdatePlanRequest,
 ): Promise<PlanResponse> {
-  return client(accessToken).staff.updatePlan(workspaceId, planId, body);
+  return afterReferenceChange(client(accessToken).staff.updatePlan(workspaceId, planId, body));
 }
 
 // ---- Hiring: job posts and the careers page's applications. Owner only
@@ -839,6 +886,90 @@ export async function getAutomationCatalog(
   return client(accessToken).staff.getAutomationCatalog(workspaceId);
 }
 
+export async function listAutomationConnections(
+  accessToken: string,
+  workspaceId: string,
+): Promise<ListConnectionsResponse> {
+  return client(accessToken).staff.listAutomationConnections(workspaceId);
+}
+
+/** Connects a new app (`connectionId` null), or changes the one it names. */
+export async function saveAutomationConnection(
+  accessToken: string,
+  workspaceId: string,
+  connectionId: string | null,
+  body: SaveConnectionRequest,
+): Promise<ConnectionResponse> {
+  const { staff } = client(accessToken);
+  return connectionId === null
+    ? staff.createAutomationConnection(workspaceId, body)
+    : staff.updateAutomationConnection(workspaceId, connectionId, body);
+}
+
+export async function archiveAutomationConnection(
+  accessToken: string,
+  workspaceId: string,
+  connectionId: string,
+): Promise<ArchiveConnectionResponse> {
+  return client(accessToken).staff.archiveAutomationConnection(workspaceId, connectionId);
+}
+
+export async function testAutomationConnection(
+  accessToken: string,
+  workspaceId: string,
+  connectionId: string,
+): Promise<TestConnectionResponse> {
+  return client(accessToken).staff.testAutomationConnection(workspaceId, connectionId);
+}
+
+/** What the site's connected apps are told, and the keys apps work leads with. */
+export async function getConnectedApps(
+  accessToken: string,
+  workspaceId: string,
+): Promise<ConnectedAppsResponse> {
+  return client(accessToken).staff.getConnectedApps(workspaceId);
+}
+
+/** The names an app uses for a site's statuses, fields and saved emails. */
+export async function getConnectedAppOptions(
+  accessToken: string,
+  workspaceId: string,
+): Promise<ConnectedAppOptionsResponse> {
+  return client(accessToken).staff.getConnectedAppOptions(workspaceId);
+}
+
+export async function listAppMessages(
+  accessToken: string,
+  workspaceId: string,
+): Promise<ListAppMessagesResponse> {
+  return client(accessToken).staff.listAppMessages(workspaceId);
+}
+
+export async function saveAppSubscription(
+  accessToken: string,
+  workspaceId: string,
+  connectionId: string,
+  body: SaveAppSubscriptionRequest,
+): Promise<AppSubscriptionResponse> {
+  return client(accessToken).staff.saveAppSubscription(workspaceId, connectionId, body);
+}
+
+export async function createAppKey(
+  accessToken: string,
+  workspaceId: string,
+  body: CreateAppKeyRequest,
+): Promise<CreateAppKeyResponse> {
+  return client(accessToken).staff.createAppKey(workspaceId, body);
+}
+
+export async function revokeAppKey(
+  accessToken: string,
+  workspaceId: string,
+  keyId: string,
+): Promise<AppKeyResponse> {
+  return client(accessToken).staff.revokeAppKey(workspaceId, keyId);
+}
+
 export async function updateAutomationDetails(
   accessToken: string,
   workspaceId: string,
@@ -933,6 +1064,15 @@ export async function getEmailSettings(
   workspaceId: string,
 ): Promise<EmailSettingsResponse> {
   return client(accessToken).staff.getEmailSettings(workspaceId);
+}
+
+/** Settings → Branding: the site's accent colour and logo inside the admin. */
+export async function updateSiteBranding(
+  accessToken: string,
+  workspaceId: string,
+  body: UpdateSiteBrandingRequestInput,
+): Promise<SiteBrandingResponse> {
+  return client(accessToken).staff.updateSiteBranding(workspaceId, body);
 }
 
 export async function updateEmailSettings(
@@ -1168,4 +1308,53 @@ export function simulateAiAutomation(
   body: AiAutomationSimulateRequest,
 ): Promise<AiAutomationSimulation> {
   return client(accessToken).staff.simulateAiAutomation(workspaceId, body);
+}
+
+export function getCentralSession(token: string) {
+  return client(token, { quiet: true }).staff.centralSession();
+}
+
+export function getCentralSites(token: string) {
+  return client(token).staff.centralSites();
+}
+
+export function centralOverview(token: string) {
+  return client(token).staff.centralOverview();
+}
+
+export function centralActivity(
+  token: string,
+  query: Parameters<StaffClient['centralActivity']>[0],
+) {
+  return client(token).staff.centralActivity(query);
+}
+
+export function centralPeople(token: string) {
+  return client(token).staff.centralPeople();
+}
+
+export function centralStaff(token: string, body: Parameters<StaffClient['centralStaff']>[0]) {
+  return client(token).staff.centralStaff(body);
+}
+
+export function centralInvite(token: string, body: Parameters<StaffClient['centralInvite']>[0]) {
+  return client(token).staff.centralInvite(body);
+}
+
+export function centralSales(token: string, body: Parameters<StaffClient['centralSales']>[0]) {
+  return client(token).staff.centralSales(body);
+}
+
+export function centralSettings(
+  token: string,
+  body: Parameters<StaffClient['centralSettings']>[0],
+) {
+  return client(token).staff.centralSettings(body);
+}
+
+export function centralModels(token: string, id: string) {
+  return client(token).staff.centralModels(id);
+}
+export function saveCentralModels(token: string, id: string, body: UpdateAiModelSettingsRequest) {
+  return client(token).staff.saveCentralModels(id, body);
 }

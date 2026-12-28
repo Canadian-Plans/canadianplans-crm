@@ -30,7 +30,7 @@ import {
   automationVersionStatusSchema,
   emailTemplateLabel,
   fillInsForTemplate,
-  flowHasLeadChangingStep,
+  flowNeedsLeadManage,
   flowDraftSchemaFor,
   isSiteTemplateKey,
   leadTypeCatalog,
@@ -67,10 +67,12 @@ import {
   type UpdateFlowDetailsRequest,
 } from '@canadian-plans/contracts';
 
+import { sensitiveFieldsKey } from '../crypto/cipher.js';
 import { templatePropertyKeys } from '../email/markup.js';
 import { loadPlanOptions } from '../plans/options.js';
 import { loadPropertyCatalog } from '../properties/catalog.js';
 import type { Scope, WriteScope } from '../tenant-scope.js';
+import { connectionChoices, connectionsReady } from './connection-store.js';
 import { cancelFlowWork, takeFlowSwitch } from './records.js';
 import { AUTOMATION_OVERDUE_AFTER_MS } from './schedule.js';
 import { loadFlowSite } from './site.js';
@@ -576,6 +578,17 @@ export async function nextVersionNumber(
 export function parsedActiveDefinition(flow: StoredFlow): FlowDefinition | null {
   if (!flow.activeVersion) return null;
   const parsed = flowDefinitionSchemaFor(flow.origin).safeParse(flow.activeVersion.definition);
+  return parsed.success ? parsed.data : null;
+}
+
+/**
+ * What the flow does, for the list: its active version, or its draft while it
+ * was never activated. Null when that one cannot be read.
+ */
+export function flowOutline(flow: StoredFlow): FlowDraft | null {
+  const stored = flow.activeVersion ?? flow.draft;
+  if (!stored) return null;
+  const parsed = flowDraftSchemaFor(flow.origin).safeParse(stored.definition);
   return parsed.success ? parsed.data : null;
 }
 
@@ -1465,7 +1478,7 @@ export class DatabaseFlowStore implements FlowStore {
       const definition = parsed.data;
       const issues = checkFlowAgainstSite(definition, await loadFlowSite(tx, ctx.workspaceId));
       if (issues.length > 0) return { status: 'invalid', issues };
-      if (flowHasLeadChangingStep(definition.steps) && !input.mayChangeLeads) {
+      if (flowNeedsLeadManage(definition.steps) && !input.mayChangeLeads) {
         return { status: 'needs_lead_manage' };
       }
 
@@ -1681,11 +1694,21 @@ export class DatabaseFlowStore implements FlowStore {
         ];
       });
 
+      const received = new Set(
+        (
+          await tx
+            .selectDistinct({ leadType: leads.leadType })
+            .from(leads)
+            .where(eq(leads.workspaceId, ctx.workspaceId))
+        ).map((row) => row.leadType),
+      );
+
       return {
         leadTypes: Object.entries(leadTypeCatalog).map(([leadType, entry]) => ({
           key: leadType,
           label: entry.label,
           stages: entry.stages.map((stage) => ({ key: stage.key, label: stage.label })),
+          used: received.has(leadType),
         })),
         templates,
         members: members.flatMap((row) =>
@@ -1699,6 +1722,11 @@ export class DatabaseFlowStore implements FlowStore {
         })),
         properties,
         taskVariables: [...FLOW_TASK_VARIABLES],
+        // Null where a key could not be kept: no migration, or no sealing key.
+        connections:
+          sensitiveFieldsKey() !== undefined && (await connectionsReady(tx))
+            ? await connectionChoices(tx, ctx.workspaceId)
+            : null,
       };
     });
   }

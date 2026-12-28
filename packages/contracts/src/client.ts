@@ -1,3 +1,23 @@
+import {
+  centralActivityQuerySchema,
+  centralActivityResponseSchema,
+  type CentralActivityQuery,
+  type CentralActivityResponse,
+  centralOverviewResponseSchema,
+  type CentralOverviewResponse,
+  centralPeopleResponseSchema,
+  type CentralPeopleResponse,
+  centralSettingsRequestSchema,
+  centralSettingsResponseSchema,
+  type CentralSettingsRequest,
+  type CentralSettingsResponse,
+} from './central-sales';
+import {
+  centralSalesRequestSchema,
+  centralSalesResponseSchema,
+  type CentralSalesRequest,
+  type CentralSalesResponse,
+} from './central-sales';
 import { mailboxResponseSchema, type MailboxQuery, type MailboxResponse } from './mailbox';
 import {
   webAnalyticsResponseSchema,
@@ -164,6 +184,42 @@ import {
   type UpdateEmailTemplateRequest,
 } from './customer-email';
 import {
+  archiveConnectionResponseSchema,
+  connectionResponseSchema,
+  listConnectionsResponseSchema,
+  saveConnectionRequestSchema,
+  testConnectionResponseSchema,
+  type ArchiveConnectionResponse,
+  type ConnectionResponse,
+  type ListConnectionsResponse,
+  type SaveConnectionRequest,
+  type TestConnectionResponse,
+} from './automation-connections';
+import {
+  appKeyResponseSchema,
+  appSubscriptionResponseSchema,
+  connectedAppOptionsResponseSchema,
+  connectedAppsResponseSchema,
+  listAppMessagesResponseSchema,
+  createAppKeyRequestSchema,
+  createAppKeyResponseSchema,
+  saveAppSubscriptionRequestSchema,
+  type AppKeyResponse,
+  type AppSubscriptionResponse,
+  type ConnectedAppOptionsResponse,
+  type ConnectedAppsResponse,
+  type ListAppMessagesResponse,
+  type CreateAppKeyRequest,
+  type CreateAppKeyResponse,
+  type SaveAppSubscriptionRequest,
+} from './connected-apps';
+import {
+  siteBrandingResponseSchema,
+  updateSiteBrandingRequestSchema,
+  type SiteBrandingResponse,
+  type UpdateSiteBrandingRequestInput,
+} from './site-branding';
+import {
   IDEMPOTENCY_KEY_HEADER,
   createLeadRequestSchema,
   createLeadResponseSchema,
@@ -220,9 +276,11 @@ import {
 } from './lead-work';
 import {
   listAssignableMembersResponseSchema,
+  listStaffPhotosResponseSchema,
   updateStaffProfileRequestSchema,
   updateStaffProfileResponseSchema,
   type ListAssignableMembersResponse,
+  type ListStaffPhotosResponse,
   type UpdateStaffProfileRequest,
   type UpdateStaffProfileResponse,
 } from './members';
@@ -242,6 +300,11 @@ import {
   setMemberRolesRequestSchema,
   setMemberRolesResponseSchema,
   staffWorkspaceAccessResponseSchema,
+  centralStaffRequestSchema,
+  centralStaffResponseSchema,
+  centralInviteRequestSchema,
+  centralInviteResponseSchema,
+  centralAdminSessionResponseSchema,
   staffWorkspacesResponseSchema,
   type ApiErrorCode,
   type InviteStaffRequest,
@@ -250,6 +313,11 @@ import {
   type SetMemberRolesRequest,
   type SetMemberRolesResponse,
   type StaffWorkspaceAccessResponse,
+  type CentralStaffRequest,
+  type CentralStaffResponse,
+  type CentralInviteRequest,
+  type CentralInviteResponse,
+  type CentralAdminSessionResponse,
   type StaffWorkspacesResponse,
 } from './staff-auth';
 import {
@@ -652,8 +720,19 @@ export interface BackendClient {
     ): Promise<TrackedChangeResponse>;
   };
   staff: {
+    centralDirectory(workspaceId: string): Promise<ListAssignableMembersResponse>;
+    centralSites(): Promise<StaffWorkspacesResponse>;
+    centralOverview(): Promise<CentralOverviewResponse>;
+    centralPeople(): Promise<CentralPeopleResponse>;
+    centralActivity(query: CentralActivityQuery): Promise<CentralActivityResponse>;
+    centralStaff(body: CentralStaffRequest): Promise<CentralStaffResponse>;
+    centralInvite(body: CentralInviteRequest): Promise<CentralInviteResponse>;
+    centralSales(body: CentralSalesRequest): Promise<CentralSalesResponse>;
+    centralSettings(body: CentralSettingsRequest): Promise<CentralSettingsResponse>;
+    centralSession(): Promise<CentralAdminSessionResponse>;
     listWorkspaces(): Promise<StaffWorkspacesResponse>;
     updateProfile(body: UpdateStaffProfileRequest): Promise<UpdateStaffProfileResponse>;
+    listPhotos(): Promise<ListStaffPhotosResponse>;
     workspaceAccess(workspaceId: string): Promise<StaffWorkspaceAccessResponse>;
     invite(workspaceId: string, body: InviteStaffRequest): Promise<InviteStaffResponse>;
     revokeMembership(workspaceId: string, membershipId: string): Promise<RevokeStaffResponse>;
@@ -823,6 +902,11 @@ export interface BackendClient {
       fileId: string,
       disposition?: 'inline' | 'attachment',
     ): Promise<JobApplicationFileLinkResponse>;
+    /** Settings → Branding: the site's accent colour and logo inside the admin. */
+    updateSiteBranding(
+      workspaceId: string,
+      body: UpdateSiteBrandingRequestInput,
+    ): Promise<SiteBrandingResponse>;
     getEmailSettings(workspaceId: string): Promise<EmailSettingsResponse>;
     updateEmailSettings(
       workspaceId: string,
@@ -856,6 +940,34 @@ export interface BackendClient {
     ): Promise<ListFlowRunsResponse>;
     createAutomation(workspaceId: string, body: CreateFlowRequest): Promise<FlowDetailResponse>;
     getAutomationCatalog(workspaceId: string): Promise<FlowCatalogResponse>;
+    getConnectedApps(workspaceId: string): Promise<ConnectedAppsResponse>;
+    getConnectedAppOptions(workspaceId: string): Promise<ConnectedAppOptionsResponse>;
+    listAppMessages(workspaceId: string): Promise<ListAppMessagesResponse>;
+    saveAppSubscription(
+      workspaceId: string,
+      connectionId: string,
+      body: SaveAppSubscriptionRequest,
+    ): Promise<AppSubscriptionResponse>;
+    createAppKey(workspaceId: string, body: CreateAppKeyRequest): Promise<CreateAppKeyResponse>;
+    revokeAppKey(workspaceId: string, keyId: string): Promise<AppKeyResponse>;
+    listAutomationConnections(workspaceId: string): Promise<ListConnectionsResponse>;
+    createAutomationConnection(
+      workspaceId: string,
+      body: SaveConnectionRequest,
+    ): Promise<ConnectionResponse>;
+    updateAutomationConnection(
+      workspaceId: string,
+      connectionId: string,
+      body: SaveConnectionRequest,
+    ): Promise<ConnectionResponse>;
+    archiveAutomationConnection(
+      workspaceId: string,
+      connectionId: string,
+    ): Promise<ArchiveConnectionResponse>;
+    testAutomationConnection(
+      workspaceId: string,
+      connectionId: string,
+    ): Promise<TestConnectionResponse>;
     getAutomation(workspaceId: string, key: AutomationKey): Promise<FlowDetailResponse>;
     updateAutomationDetails(
       workspaceId: string,
@@ -1017,6 +1129,12 @@ export interface BackendClient {
     /** The site's Ask AI usage per member: counts only (owner only). */
     getAiUsage(workspaceId: string, query?: AiUsageQueryInput): Promise<AiUsageResponse>;
     /** The site's allowed Ask AI models and the Gateway catalogue to pick from (owner only). */
+    centralModels(workspaceId: string): Promise<AiModelSettingsResponse>;
+    /** Saves the site's allowed Ask AI models and default (owner only). */
+    saveCentralModels(
+      workspaceId: string,
+      body: UpdateAiModelSettingsRequest,
+    ): Promise<UpdateAiModelSettingsResponse>;
     getAiModelSettings(workspaceId: string): Promise<AiModelSettingsResponse>;
     /** Saves the site's allowed Ask AI models and default (owner only). */
     updateAiModelSettings(
@@ -1421,6 +1539,71 @@ export function createBackendClient(options: BackendClientOptions): BackendClien
     },
 
     staff: {
+      centralDirectory: (workspaceId) =>
+        call({
+          method: 'GET',
+          path: `/api/v1/staff/central/workspaces/${encode(workspaceId)}/members`,
+          responseSchema: listAssignableMembersResponseSchema,
+        }),
+      centralSites: () =>
+        call({
+          method: 'GET',
+          path: '/api/v1/staff/central/sites',
+          responseSchema: staffWorkspacesResponseSchema,
+        }),
+      centralOverview: () =>
+        call({
+          method: 'GET',
+          path: '/api/v1/staff/central/overview',
+          responseSchema: centralOverviewResponseSchema,
+        }),
+      centralActivity: (query) =>
+        call({
+          method: 'GET',
+          path: '/api/v1/staff/central/activity',
+          query: centralActivityQuerySchema.parse(query),
+          responseSchema: centralActivityResponseSchema,
+        }),
+      centralPeople: () =>
+        call({
+          method: 'GET',
+          path: '/api/v1/staff/central/people',
+          responseSchema: centralPeopleResponseSchema,
+        }),
+      centralStaff: (body) =>
+        call({
+          method: 'POST',
+          path: '/api/v1/staff/central/staff',
+          body: centralStaffRequestSchema.parse(body),
+          responseSchema: centralStaffResponseSchema,
+        }),
+      centralInvite: (body) =>
+        call({
+          method: 'POST',
+          path: '/api/v1/staff/central/invitations',
+          body: centralInviteRequestSchema.parse(body),
+          responseSchema: centralInviteResponseSchema,
+        }),
+      centralSales: (body) =>
+        call({
+          method: 'POST',
+          path: '/api/v1/staff/central/sales',
+          body: centralSalesRequestSchema.parse(body),
+          responseSchema: centralSalesResponseSchema,
+        }),
+      centralSettings: (body) =>
+        call({
+          method: 'POST',
+          path: '/api/v1/staff/central/report-settings',
+          body: centralSettingsRequestSchema.parse(body),
+          responseSchema: centralSettingsResponseSchema,
+        }),
+      centralSession: () =>
+        call({
+          method: 'GET',
+          path: '/api/v1/staff/central/session',
+          responseSchema: centralAdminSessionResponseSchema,
+        }),
       listWorkspaces: () =>
         call({
           method: 'GET',
@@ -1433,6 +1616,12 @@ export function createBackendClient(options: BackendClientOptions): BackendClien
           path: '/api/v1/staff/profile',
           body: updateStaffProfileRequestSchema.parse(body),
           responseSchema: updateStaffProfileResponseSchema,
+        }),
+      listPhotos: () =>
+        call({
+          method: 'GET',
+          path: '/api/v1/staff/photos',
+          responseSchema: listStaffPhotosResponseSchema,
         }),
       workspaceAccess: (workspaceId) =>
         call({
@@ -1569,7 +1758,7 @@ export function createBackendClient(options: BackendClientOptions): BackendClien
         call({
           method: 'GET',
           path: `/api/v1/staff/workspaces/${encode(workspaceId)}/leads/summary`,
-          query: { dueBy: query?.dueBy },
+          query: { dueBy: query?.dueBy, usedProperties: query?.usedProperties },
           responseSchema: leadsSummaryResponseSchema,
         }),
       leadStats: (workspaceId, query) =>
@@ -1903,6 +2092,13 @@ export function createBackendClient(options: BackendClientOptions): BackendClien
           path: `/api/v1/staff/workspaces/${encode(workspaceId)}/email/settings`,
           responseSchema: emailSettingsResponseSchema,
         }),
+      updateSiteBranding: (workspaceId, body) =>
+        call({
+          method: 'PUT',
+          path: `/api/v1/staff/workspaces/${encode(workspaceId)}/branding`,
+          body: updateSiteBrandingRequestSchema.parse(body),
+          responseSchema: siteBrandingResponseSchema,
+        }),
       updateEmailSettings: (workspaceId, body) =>
         call({
           method: 'PUT',
@@ -1970,6 +2166,76 @@ export function createBackendClient(options: BackendClientOptions): BackendClien
           method: 'GET',
           path: `/api/v1/staff/workspaces/${encode(workspaceId)}/automations/catalog`,
           responseSchema: flowCatalogResponseSchema,
+        }),
+      getConnectedApps: (workspaceId) =>
+        call({
+          method: 'GET',
+          path: `/api/v1/staff/workspaces/${encode(workspaceId)}/connected-apps`,
+          responseSchema: connectedAppsResponseSchema,
+        }),
+      getConnectedAppOptions: (workspaceId) =>
+        call({
+          method: 'GET',
+          path: `/api/v1/staff/workspaces/${encode(workspaceId)}/connected-apps/options`,
+          responseSchema: connectedAppOptionsResponseSchema,
+        }),
+      listAppMessages: (workspaceId) =>
+        call({
+          method: 'GET',
+          path: `/api/v1/staff/workspaces/${encode(workspaceId)}/connected-apps/messages`,
+          responseSchema: listAppMessagesResponseSchema,
+        }),
+      saveAppSubscription: (workspaceId, connectionId, body) =>
+        call({
+          method: 'PUT',
+          path: `/api/v1/staff/workspaces/${encode(workspaceId)}/connected-apps/subscriptions/${encode(connectionId)}`,
+          body: saveAppSubscriptionRequestSchema.parse(body),
+          responseSchema: appSubscriptionResponseSchema,
+        }),
+      createAppKey: (workspaceId, body) =>
+        call({
+          method: 'POST',
+          path: `/api/v1/staff/workspaces/${encode(workspaceId)}/connected-apps/keys`,
+          body: createAppKeyRequestSchema.parse(body),
+          responseSchema: createAppKeyResponseSchema,
+        }),
+      revokeAppKey: (workspaceId, keyId) =>
+        call({
+          method: 'POST',
+          path: `/api/v1/staff/workspaces/${encode(workspaceId)}/connected-apps/keys/${encode(keyId)}/revoke`,
+          responseSchema: appKeyResponseSchema,
+        }),
+      listAutomationConnections: (workspaceId) =>
+        call({
+          method: 'GET',
+          path: `/api/v1/staff/workspaces/${encode(workspaceId)}/automation-connections`,
+          responseSchema: listConnectionsResponseSchema,
+        }),
+      createAutomationConnection: (workspaceId, body) =>
+        call({
+          method: 'POST',
+          path: `/api/v1/staff/workspaces/${encode(workspaceId)}/automation-connections`,
+          body: saveConnectionRequestSchema.parse(body),
+          responseSchema: connectionResponseSchema,
+        }),
+      updateAutomationConnection: (workspaceId, connectionId, body) =>
+        call({
+          method: 'PUT',
+          path: `/api/v1/staff/workspaces/${encode(workspaceId)}/automation-connections/${encode(connectionId)}`,
+          body: saveConnectionRequestSchema.parse(body),
+          responseSchema: connectionResponseSchema,
+        }),
+      archiveAutomationConnection: (workspaceId, connectionId) =>
+        call({
+          method: 'POST',
+          path: `/api/v1/staff/workspaces/${encode(workspaceId)}/automation-connections/${encode(connectionId)}/archive`,
+          responseSchema: archiveConnectionResponseSchema,
+        }),
+      testAutomationConnection: (workspaceId, connectionId) =>
+        call({
+          method: 'POST',
+          path: `/api/v1/staff/workspaces/${encode(workspaceId)}/automation-connections/${encode(connectionId)}/test`,
+          responseSchema: testConnectionResponseSchema,
         }),
       getAutomation: (workspaceId, key) =>
         call({
@@ -2233,6 +2499,19 @@ export function createBackendClient(options: BackendClientOptions): BackendClien
           path: `/api/v1/staff/workspaces/${encode(workspaceId)}/ai/usage`,
           query: { period: aiUsageQuerySchema.parse(query ?? {}).period },
           responseSchema: aiUsageResponseSchema,
+        }),
+      centralModels: async (workspaceId) =>
+        call({
+          method: 'GET',
+          path: `/api/v1/staff/central/workspaces/${encode(workspaceId)}/ai/model-settings`,
+          responseSchema: aiModelSettingsResponseSchema,
+        }),
+      saveCentralModels: async (workspaceId, body) =>
+        call({
+          method: 'PUT',
+          path: `/api/v1/staff/central/workspaces/${encode(workspaceId)}/ai/model-settings`,
+          body: updateAiModelSettingsRequestSchema.parse(body),
+          responseSchema: updateAiModelSettingsResponseSchema,
         }),
       getAiModelSettings: async (workspaceId) =>
         call({

@@ -18,6 +18,8 @@ live) → this file → [ARCHITECTURE.md](ARCHITECTURE.md) (how it works) →
 
 ## 1. Where everything is
 
+- [Staff UI review](design/new-ui.md) runs separately on `new-ui`. Its preview uses live records.
+
 - **GitHub**: `GT-Sales/crm`. `main` deploys both apps; work goes through pull
   requests. CI (`.github/workflows/ci.yml`, job `verify`) runs on PRs and on
   `main`: lint, format, typecheck, migrations on a disposable Postgres, the
@@ -48,14 +50,15 @@ live) → this file → [ARCHITECTURE.md](ARCHITECTURE.md) (how it works) →
   (`/storage/v1/s3`); the backend's `R2_*` variables hold the Storage S3 keys.
   Bucket `documents` holds the CRM's files (and Get Canada Sim's originals,
   which the CRM only reads).
-- **Auth**: Supabase Auth on the same project: email and password,
+- **Auth**: [Google sign-in setup](RUNBOOKS/google-sign-in.md) is live for staff. Supabase Auth on the same project: email and password,
   confirmation required, sign-ups allowed (the invitation flow needs them:
   `/join` signs an invited person up with an email one-time code).
   Site URL `https://crm.gtsales.ca`, redirect URL
   `https://crm.gtsales.ca/**`. Custom SMTP (Authentication →
   Emails → SMTP): host `smtp.resend.com`, port 465, user `resend`, password a
   Resend API key of Get Canada Sim's account, a sender on `getcanadasim.com`
-  (for example `Canadian Plans CRM <crm@getcanadasim.com>`). No multi-factor step.
+  (for example `Canadian Plans CRM <crm@getcanadasim.com>`). Authenticator
+  codes (TOTP) must stay enabled under Authentication → Multi-Factor.
 - **Email**: Get Canada Sim's Resend account (domain `getcanadasim.com`).
   Railway holds `EMAIL_PROVIDER=resend` and `RESEND_API_KEY`, a full-access
   key (a sending-only key gets 401 when reading a reply). Each site's sender
@@ -104,6 +107,10 @@ ENV.md and set on Railway, Vercel or GitHub.
   was added by hand after the backfill so a contact form is not refused.
   An owner changes a key's lead types in Settings → Integrations ("Edit lead
   types").
+- **CanadaWide's staff cutover: 2026-12-24.** Staff work CanadaWide leads only
+  in the CRM; the old admin's lead and order pages are view-only (`CRM_LEADS`
+  in Get Canada Sim). The three staff roles (Owner, Manager, Agent; migrations
+  0074 and 0075) are live since the same day.
 - **Histories.** All CanadaWide leads and Get Canada Sim's orders and partner
   applications from before the CRM, with notes, reminders as tasks, SIM
   numbers, change request history and document copies, are in the CRM
@@ -118,8 +125,10 @@ ENV.md and set on Railway, Vercel or GitHub.
   Email; a site without them sends no customer mail (`no_sender`). CanadaWide
   has saved settings. A customer's reply to a CRM mail lands on the lead
   since 2026-11-14.
-- **Automations.** Every site's six built-in flows are seeded off. The
-  repository records no flow switched on in production.
+- **Automations.** See the [builder and testing guide](RUNBOOKS/automation-builder.md). Every site's six built-in flows are seeded off. On
+  2026-12-23 two automations were on in production, both on USA Wide
+  (workspace `t-mobile`): the order received email and a new-order email to
+  the team.
 - **Ask AI** is on for both sites since 2026-11-04
   (`AI_ASSISTANT_WORKSPACE_IDS` and `AI_AUTOMATION_WORKSPACE_IDS` list both):
   reads, confirmed cards, automation drafts that staff save explicitly, and
@@ -131,8 +140,17 @@ ENV.md and set on Railway, Vercel or GitHub.
   but storage no longer has leaves the run green with a warning and one owner
   alert (`backup_objects_missing`).
 
+- **Central admin (GCS-168 and GCS-173)**. Applied migrations 0062–0065 on Canadian Plans on 2026-12-21. One approved operator was provisioned and audited. Verified grant lookup, assigned sites and shared defaults in SQL. Signed-in browser verification remains outstanding. See the [database runbook](RUNBOOKS/database.md#0062-and-0063-central-admin-authorization).
+
 ## 3. Waiting for the owner
 
+- **Connected apps** (Central admin → Developers): migrations 0076 and 0077 not
+  applied. Until then the page says it is not switched on and nothing is sent.
+  _How:_ [RUNBOOKS/database.md](RUNBOOKS/database.md), then
+  [RUNBOOKS/connected-apps.md](RUNBOOKS/connected-apps.md).
+- **US dollar plans**: migration 0079 (`plans.currency` may be CAD or USD) not
+  applied. Apply it before releasing the backend that offers the currency.
+  _How:_ [RUNBOOKS/database.md](RUNBOOKS/database.md).
 - **Migration 0050**. Not applied: the tool asked for the owner's confirmation
   and got no answer. Nothing breaks without it; a rescued Get Canada Sim order
   whose name or email is completed later is still not copied to the old admin.
@@ -158,9 +176,11 @@ ENV.md and set on Railway, Vercel or GitHub.
   (migrations 0056 and 0057 applied with their tracker rows; Magic Link and
   Confirm signup templates carry `{{ .Token }}`; OTP expiry 3600 s, length 6).
   Left: invite a spare address and walk through `/join` once.
-- **The Hiring role**: migration 0058 applied 2026-12-13 (57 tracker rows).
-  A site's `hiring` row in `app.roles` is created by the first invitation
-  that names the role.
+- **Site branding** (Settings → Branding): migrations 0059 and 0060 applied
+  2026-12-17 (59 tracker rows). Left: each site's owner picks its colour and
+  logo.
+- **Hiring stages** "Called for interview" and "No show": migration 0061 applied
+  2026-12-20 (60 tracker rows).
 - **Does either site have a contact form?** `contact_message` is on all four
   active keys as a precaution. _How:_ Confirm; remove the type from a key that
   does not need it.
@@ -179,16 +199,8 @@ ENV.md and set on Railway, Vercel or GitHub.
   directly. _How:_ Vercel → CanadaWide → Environment Variables:
   `CRM_ID_STEP=on` for Production, redeploy. Then drop the last two anonymous
   policies (§5).
-- **CanadaWide's staff cutover**. Staff still use the old admin. _How:_ On a
-  day the owner picks: re-run the import
-  ([RUNBOOKS/legacy-import.md](RUNBOOKS/legacy-import.md)), then staff work
-  only in the CRM; then the cutover clean-up (§4).
 - **CanadaWide's email style**. Not recorded as set. _How:_ Settings → Email →
   Style "Website hero", brand colour `#0966ff`, accent `#c0ff72`.
-- **CanadaWide intake fallback**. Prepared, not applied. CanadaWide's side is
-  on its branch `claude/crm-intake-fallback`. _How:_
-  [RUNBOOKS/intake-fallback.md](RUNBOOKS/intake-fallback.md), "Switching it
-  on".
 - **`AI_ACTION_SIGNING_SECRET`**. Not confirmed as set. Until it is, the
   Gateway key signs AI cards and the startup log warns. _How:_ ENV.md,
   Railway.
@@ -217,10 +229,8 @@ ENV.md and set on Railway, Vercel or GitHub.
 - **The intake check's controlled failure**. Not done. _How:_
   [RUNBOOKS/intake-check.md](RUNBOOKS/intake-check.md), "The controlled
   failure". Record the result here.
-- **Automations**. No flow is on. _How:_ Switch a built-in flow on only after
-  checking the website does not send the same email. Decide whether the Orders
-  role alone may override the documents check (today it also needs
-  `lead.manage`).
+- **Automations**. On for USA Wide only. _How:_ Turn a ready-made email on only after
+  checking the website does not send the same email.
 - **Team**. The other admins are not invited. _How:_ Settings → Team (after
   the 0057 step above): each gets an email with a link to `/join`, where they
   enter their email, a one-time code, their name and a password. An
@@ -245,7 +255,7 @@ submission so a retry never makes a second order.
 - **Cross-site inbox, contact page, split and merge of contacts** (not
   started): one query per site the member belongs to, a page with one
   person's leads across sites, audited split/merge.
-- **Cutover clean-up**, once CanadaWide's staff are on the CRM: a migration
+- **Cutover clean-up**, when the old admin is removed: a migration
   dropping the 0002 mirror and the 0005/0006 identity mirror functions, and
   removing the Internet and Mobility Leads pages from the Get Canada Sim
   admin. The same for the 0041 mirror when the old Get Canada Sim admin is
@@ -281,7 +291,13 @@ submission so a retry never makes a second order.
   email.**
 - **Latency.** A warm staff read is one round trip Singapore to Mumbai
   (~58 ms) per statement, Auth's `getUser` (~100 ms, cached 60 s) and the
-  data transaction. Levers, safest first: send BEGIN and the tenant context
+  data transaction. Staff HTTP logs include elapsed milliseconds for rate limiting
+  (`limitMs`), verification (`authMs`), the access snapshot (`accessMs`), pool
+  checkout plus BEGIN (`poolAndBeginMs`), context setup (`contextMs`) and the
+  transaction callback including SQL and mapping (`workMs`). Repeated phases
+  accumulate, so concurrent work can overlap. Missing fields mean no completed
+  measurement. Compare by route and status, without exporting raw logs.
+  Levers, safest first: send BEGIN and the tenant context
   together; the session pooler with `prepare: true`; the access read and the
   data in one transaction. The query plans are not the problem.
 - **Error tracking is unset** (`SENTRY_DSN`, `NEXT_PUBLIC_SENTRY_DSN`).

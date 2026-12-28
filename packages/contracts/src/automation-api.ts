@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
 import { AUTOMATION_MAX_FLOWS, automationKeySchema, customFlowKeySchema } from './automation-keys';
+import { CONNECTION_MAX, connectionSchema } from './automation-connections';
 import {
   AUTOMATION_RUN_PAGE,
   AUTOMATION_RUN_STATUSES,
@@ -53,6 +54,17 @@ export const flowSummarySchema = z.object({
 });
 export type FlowSummary = z.infer<typeof flowSummarySchema>;
 
+/** A flow in the list: its summary and what it does. */
+export const flowListItemSchema = flowSummarySchema.extend({
+  /**
+   * For the list to say in words: the active version, or the draft before the
+   * first activation; null when it cannot be read. Optional, so an admin
+   * released before its backend still reads the list.
+   */
+  outline: flowDraftSchemaFor('builtin').nullable().optional(),
+});
+export type FlowListItem = z.infer<typeof flowListItemSchema>;
+
 /** The archived flows come a page at a time: archiving has no limit. */
 export const AUTOMATION_ARCHIVED_PAGE = 50;
 
@@ -74,7 +86,7 @@ export type FlowListQuery = z.infer<typeof flowListQuerySchema>;
  */
 export const flowListResponseSchema = z.object({
   automations: z
-    .array(flowSummarySchema)
+    .array(flowListItemSchema)
     .max(Math.max(AUTOMATION_MAX_FLOWS, AUTOMATION_ARCHIVED_PAGE)),
   nextBefore: automationKeySchema.nullable(),
   warnings: z.array(flowOverlapWarningSchema).max(100),
@@ -236,6 +248,7 @@ export type FlowRunResponse = z.infer<typeof flowRunResponseSchema>;
 export const testFlowRequestSchema = z
   .object({
     sendEmail: z.boolean().optional(),
+    transition: z.object({ from: leadStageSchema, to: leadStageSchema }).strict().optional(),
     definition: flowDefinitionSchemaFor('builtin').optional(),
   })
   .strict();
@@ -245,6 +258,7 @@ export const AUTOMATION_TEST_RUNS_PER_MINUTE = 5;
 export type TestFlowRequest = z.infer<typeof testFlowRequestSchema>;
 
 export const testFlowResponseSchema = z.object({
+  conditionsMatched: z.boolean().optional(),
   status: z.enum(AUTOMATION_RUN_STATUSES),
   reason: automationReasonSchema.nullable(),
   detail: z.string().max(200).nullable(),
@@ -266,6 +280,8 @@ export const flowCatalogResponseSchema = z.object({
         key: leadTypeSchema,
         label: z.string(),
         stages: z.array(z.object({ key: leadStageSchema, label: z.string() })).max(100),
+        /** Whether the site has ever received a lead of this type; absent from an older backend. */
+        used: z.boolean().optional(),
       }),
     )
     .max(50),
@@ -310,6 +326,16 @@ export const flowCatalogResponseSchema = z.object({
     )
     .max(500),
   taskVariables: z.array(z.string()).max(50),
+  /**
+   * The apps the site can send a lead to, by name, each with why its last send
+   * did not arrive; null when this deployment cannot keep their keys, absent
+   * from an older backend.
+   */
+  connections: z
+    .array(connectionSchema.pick({ id: true, name: true, format: true, lastErrorCode: true }))
+    .max(CONNECTION_MAX)
+    .nullable()
+    .optional(),
   requestId: requestIdSchema,
 });
 export type FlowCatalogResponse = z.infer<typeof flowCatalogResponseSchema>;

@@ -38,7 +38,7 @@ const messages: Partial<Record<ApiErrorCode, string>> = {
     'That stage move is not allowed; `details.allowed` lists the moves from this stage.',
   activation_details_required: 'An activation date is required to activate this order.',
   documents_override_not_allowed:
-    'Only the site owner or an Orders member can override the documents check.',
+    'Only the site owner or a manager can override the documents check.',
   documents_incomplete: 'Required documents are not yet approved for this order.',
   document_override_reason_required: 'A reason is required to override the document checklist.',
   feature_not_ready: 'This action is not enabled for this site yet.',
@@ -84,6 +84,17 @@ const messages: Partial<Record<ApiErrorCode, string>> = {
   automation_not_found: 'No automation rule with this key on this site.',
   plan_not_available: 'The chosen plan is not available on this site for this kind of order.',
   intake_check_off: 'The intake check is off on this deployment.',
+  connection_not_found: 'That app is not connected to this site.',
+  connection_limit_reached: 'This site already has 20 connected apps. Remove one first.',
+  connection_secret_required: 'Enter the key again.',
+  app_key_invalid:
+    'The key is missing, wrong or revoked. Send it as `Authorization: Bearer cpak_…`.',
+  app_permission_denied: 'This key may not do that; `details.permission` names what it lacks.',
+  app_key_not_found: 'No key with this id on this site.',
+  app_key_limit_reached: 'This site already has 20 keys. Revoke one first.',
+  app_email_limit_reached: 'Apps have already sent this lead the most emails they may in 24 hours.',
+  unsubscribe_link_unavailable:
+    'Follow-up emails need an unsubscribe link, and this deployment cannot make one yet.',
   automation_limit_reached: 'This site already has 50 flows. Archive one first.',
   revision_conflict: 'Someone else changed this flow. Reload to see their changes.',
   flow_invalid: 'The flow is not ready to be activated.',
@@ -99,6 +110,7 @@ const messages: Partial<Record<ApiErrorCode, string>> = {
   email_template_builtin: 'A built-in email template cannot be archived.',
   email_template_limit_reached:
     'This site already has 50 email templates of its own. Archive one first.',
+  branding_not_ready: 'Branding needs a database update that has not been applied yet.',
   ai_unavailable: 'Ask AI is not available here.',
   ai_rate_limited: 'Too many Ask AI questions just now. Try again shortly.',
   conversation_not_found: 'You have no Ask AI conversation with this id on this site.',

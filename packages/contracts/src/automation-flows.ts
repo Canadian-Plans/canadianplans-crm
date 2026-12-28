@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
 import { BUILT_IN_AUTOMATIONS } from './automations';
+import { SEND_DATA_MAX_FIELDS, SEND_DATA_NOTE_MAX } from './automation-connections';
 import {
   AUTOMATION_MAX_FLOWS,
   automationKeySchema,
@@ -12,6 +13,8 @@ import {
   type EmailTemplateKey,
 } from './customer-email';
 import {
+  allowedStageMoves,
+  leadTypeEntry,
   isLeadStage,
   leadStageLabel,
   leadTypeCatalog,
@@ -54,6 +57,7 @@ export const FLOW_STEP_KINDS = [
   'assign_lead',
   'update_lead',
   'notify_staff',
+  'send_data',
   'if_else',
   'wait',
 ] as const;
@@ -139,6 +143,8 @@ export const AUTOMATION_REASONS = [
   // A wait or time trigger of the flow is two ticks past due: the scheduler
   // is behind or does not run this site.
   'work_overdue',
+  // The app a `send_data` step names was removed from the site.
+  'connection_unavailable',
 ] as const;
 export const automationReasonSchema = z.enum(AUTOMATION_REASONS);
 export type AutomationReason = z.infer<typeof automationReasonSchema>;
@@ -177,6 +183,8 @@ export const AUTOMATION_MAX_TRIGGER_DAYS = 90;
 const MAX_CONDITION_VALUES = 20;
 const MAX_TRIGGER_TYPES = 5;
 const MAX_NOTIFY_MEMBERS = 10;
+/** The addresses outside the team one notification may go to. */
+export const MAX_NOTIFY_EMAILS = 5;
 
 // ---------------------------------------------------------------------------
 // Shapes
@@ -272,6 +280,9 @@ export const flowTriggerSchema = z.discriminatedUnion('kind', [
   z
     .object({
       kind: z.literal('stage_entered'),
+      // Absent for original entry triggers, including the initial submission.
+      // A source (including 'any') requires a genuine transition.
+      fromStage: leadStageSchema.optional(),
       leadType: leadTypeSchema,
       stage: leadStageSchema,
       when: whenSchema,
@@ -317,6 +328,7 @@ const flowDraftTriggerSchema = z.discriminatedUnion('kind', [
   z
     .object({
       kind: z.literal('stage_entered'),
+      fromStage: leadStageSchema.optional(),
       leadType: leadTypeSchema.nullable(),
       stage: leadStageSchema.nullable(),
       when: whenSchema,
@@ -373,11 +385,43 @@ export type FlowLeadChange = z.infer<typeof leadChangeSchema>;
 
 const taskTitleSchema = z.string().min(1).max(200);
 const dueInDaysSchema = z.int().min(0).max(365).nullable();
+export const notifyEmailsSchema = z.array(z.email().max(254)).max(MAX_NOTIFY_EMAILS);
 const notifyFields = {
   toAssignee: z.boolean(),
   actorIds: z.array(z.uuid()).max(MAX_NOTIFY_MEMBERS),
   note: z.string().max(300),
+  // Both absent on the steps saved before they existed.
+  emails: notifyEmailsSchema.optional(),
+  includeDetails: z.boolean().optional(),
 };
+
+export interface NotifyStaffStep {
+  id: string;
+  kind: 'notify_staff';
+  toAssignee: boolean;
+  actorIds: string[];
+  note: string;
+  /** Addresses with no account here that get the mail too. */
+  emails?: string[] | undefined;
+  /** The mail shows what the customer submitted, not only the lead's link. */
+  includeDetails?: boolean | undefined;
+}
+
+const sendDataFields = {
+  // Absent: everything the customer submitted. A sensitive property is never sent.
+  fields: z.array(propertyKeySchema).min(1).max(SEND_DATA_MAX_FIELDS).optional(),
+  note: z.string().max(SEND_DATA_NOTE_MAX),
+};
+
+export interface SendDataStep {
+  id: string;
+  kind: 'send_data';
+  connectionId: string;
+  /** The details to send (`name`, `email`, `phone` or a property's key); absent, everything. */
+  fields?: string[] | undefined;
+  /** Goes along with the details: what the app, or Claude, should do with them. */
+  note: string;
+}
 
 export type FlowStep =
   | { id: string; kind: 'send_email'; template: EmailTemplateKey }
@@ -390,7 +434,8 @@ export type FlowStep =
     }
   | { id: string; kind: 'assign_lead'; actorId: string; reassign: boolean }
   | { id: string; kind: 'update_lead'; change: FlowLeadChange }
-  | { id: string; kind: 'notify_staff'; toAssignee: boolean; actorIds: string[]; note: string }
+  | NotifyStaffStep
+  | SendDataStep
   | { id: string; kind: 'if_else'; condition: ConditionGroup; then: FlowStep[]; else: FlowStep[] }
   | { id: string; kind: 'wait'; for: Duration };
 
@@ -406,7 +451,8 @@ export type FlowDraftStep =
     }
   | { id: string; kind: 'assign_lead'; actorId: string | null; reassign: boolean }
   | { id: string; kind: 'update_lead'; change: FlowLeadChange | null }
-  | { id: string; kind: 'notify_staff'; toAssignee: boolean; actorIds: string[]; note: string }
+  | NotifyStaffStep
+  | (Omit<SendDataStep, 'connectionId'> & { connectionId: string | null })
   | {
       id: string;
       kind: 'if_else';
@@ -442,6 +488,14 @@ export const flowStepSchema: z.ZodType<FlowStep> = z.lazy(() =>
       .object({ id: stepIdSchema, kind: z.literal('update_lead'), change: leadChangeSchema })
       .strict(),
     z.object({ id: stepIdSchema, kind: z.literal('notify_staff'), ...notifyFields }).strict(),
+    z
+      .object({
+        id: stepIdSchema,
+        kind: z.literal('send_data'),
+        connectionId: z.uuid(),
+        ...sendDataFields,
+      })
+      .strict(),
     z
       .object({
         id: stepIdSchema,
@@ -489,6 +543,14 @@ export const flowDraftStepSchema: z.ZodType<FlowDraftStep> = z.lazy(() =>
       })
       .strict(),
     z.object({ id: stepIdSchema, kind: z.literal('notify_staff'), ...notifyFields }).strict(),
+    z
+      .object({
+        id: stepIdSchema,
+        kind: z.literal('send_data'),
+        connectionId: z.uuid().nullable(),
+        ...sendDataFields,
+      })
+      .strict(),
     z
       .object({
         id: stepIdSchema,
@@ -573,6 +635,7 @@ export const FLOW_ISSUE_CODES = [
   'definition_invalid',
   'activator_unavailable',
   'work_overdue',
+  'connection_unavailable',
 ] as const;
 export const flowIssueCodeSchema = z.enum(FLOW_ISSUE_CODES);
 export type FlowIssueCode = z.infer<typeof flowIssueCodeSchema>;
@@ -694,31 +757,70 @@ function draftTriggerTypes(trigger: FlowDraftTrigger | null): readonly string[] 
   }
 }
 
+// Transitions offered by the editor and synthetic previews. Closing an
+// unfinished checkout leaves it unsubmitted, so the engine will not run.
+export function statusDestinations(type: string, from: string): string[] {
+  const entry = leadTypeEntry(type);
+  if (!entry) return [];
+  const starts = entry.stages.filter((s) => from === 'any' || s.key === from);
+  const targets = new Set(
+    starts.flatMap((s) =>
+      allowedStageMoves(type, s.key).filter(
+        (to) =>
+          to !== 'incomplete' &&
+          !(s.key === 'incomplete' && entry.outcomes?.lost.stages.includes(to)),
+      ),
+    ),
+  );
+  return entry.stages.map((s) => s.key).filter((k) => targets.has(k));
+}
+
 /** Whether an event set off in a write (a submission or a stage entry) is this trigger's. */
 export function triggerMatchesEvent(
   trigger: FlowTrigger,
-  event: { kind: 'lead_submitted' | 'stage_entered'; leadType: string; stage: string },
+  event: {
+    kind: 'lead_submitted' | 'stage_entered';
+    leadType: string;
+    stage: string;
+    previousStage?: string;
+  },
 ): boolean {
   if (trigger.kind === 'lead_submitted') {
     return event.kind === 'lead_submitted' && trigger.leadTypes.includes(event.leadType);
   }
   if (trigger.kind === 'stage_entered') {
+    if (event.kind !== 'stage_entered' || trigger.leadType !== event.leadType) return false;
+    if (trigger.fromStage === undefined) return trigger.stage === event.stage;
+    const from = event.previousStage;
     return (
-      event.kind === 'stage_entered' &&
-      trigger.leadType === event.leadType &&
-      trigger.stage === event.stage
+      from !== undefined &&
+      from !== event.stage &&
+      (trigger.fromStage === 'any' || trigger.fromStage === from) &&
+      (trigger.stage === 'any' || trigger.stage === event.stage)
     );
   }
   return false;
 }
 
-/** Whether a step changes the lead or makes work for staff (assign, update, task): activating it needs `lead.manage` (R5). */
-export function flowHasLeadChangingStep(steps: readonly FlowStep[]): boolean {
+/** Whether a notification has anyone to go to. */
+export function hasNotifyRecipient(
+  step: Pick<NotifyStaffStep, 'toAssignee' | 'actorIds' | 'emails'>,
+): boolean {
+  return step.toAssignee || step.actorIds.length > 0 || (step.emails ?? []).length > 0;
+}
+
+/**
+ * Whether activating the steps needs `lead.manage` (R5): one changes the lead,
+ * makes work for staff (assign, update, task), or sends out the customer's details.
+ */
+export function flowNeedsLeadManage(steps: readonly FlowStep[]): boolean {
   let found = false;
   walkSteps(steps, (step) => {
     if (step.kind === 'assign_lead' || step.kind === 'update_lead' || step.kind === 'create_task') {
       found = true;
     }
+    if (step.kind === 'notify_staff' && step.includeDetails) found = true;
+    if (step.kind === 'send_data') found = true;
   });
   return found;
 }
@@ -945,6 +1047,21 @@ function checkStructure(
 
   if (trigger) {
     if (trigger.kind === 'stage_entered' || trigger.kind === 'time_in_stage') {
+      if (
+        trigger.kind === 'stage_entered' &&
+        trigger.fromStage !== undefined &&
+        trigger.leadType !== null &&
+        isKnownLeadType(trigger.leadType)
+      ) {
+        const destinations = statusDestinations(trigger.leadType, trigger.fromStage);
+        if (!destinations.length) issue('stage_unavailable', ['trigger', 'fromStage']);
+        else if (
+          trigger.stage !== null &&
+          trigger.stage !== 'any' &&
+          !destinations.includes(trigger.stage)
+        )
+          issue('stage_unavailable', ['trigger', 'stage']);
+      }
       if (trigger.stage !== null && trigger.leadType !== null) {
         if (
           trigger.stage === 'incomplete' ||
@@ -1004,11 +1121,22 @@ function checkStructure(
           }
           break;
         case 'notify_staff':
-          if (activatable && !step.toAssignee && step.actorIds.length === 0) {
+          if (activatable && !hasNotifyRecipient(step)) {
             issue('a notification needs at least one recipient', at);
+          }
+          if (
+            new Set(step.emails?.map((email) => email.toLowerCase())).size !==
+            (step.emails ?? []).length
+          ) {
+            issue('an address twice', [...at, 'emails']);
           }
           if (new Set(step.actorIds).size !== step.actorIds.length) {
             issue('a member twice', [...at, 'actorIds']);
+          }
+          break;
+        case 'send_data':
+          if (new Set(step.fields).size !== (step.fields ?? []).length) {
+            issue('a detail twice', [...at, 'fields']);
           }
           break;
         case 'wait':
@@ -1067,6 +1195,8 @@ export interface FlowSite {
   /** Every plan of the site (inactive ones included), by id. */
   readonly plans: ReadonlyMap<string, { readonly leadType: string }>;
   readonly catalog: PropertyCatalog;
+  /** The ids of the apps it can send to; absent, it has none. */
+  readonly connectionIds?: ReadonlySet<string>;
 }
 
 /**
@@ -1075,7 +1205,7 @@ export interface FlowSite {
  * does not list, a template that is gone or archived (or one of its `{prop:…}`
  * a customer may not see for a trigger type), a property a condition, a
  * lead update or a task title may not use, a plan of another site or type,
- * a member who is not active. Settings a draft has not set yet are skipped.
+ * a member who is not active, an app that was removed. Settings a draft has not set yet are skipped.
  * `ref` is the key or id at fault, never a value.
  */
 export function checkFlowAgainstSite(
@@ -1094,6 +1224,16 @@ export function checkFlowAgainstSite(
       if (trigger.leadType !== null) {
         if (!isKnownLeadType(trigger.leadType)) {
           add('trigger.leadType', 'lead_type_unavailable', trigger.leadType);
+        } else if (trigger.kind === 'stage_entered' && trigger.fromStage !== undefined) {
+          const destinations = statusDestinations(trigger.leadType, trigger.fromStage);
+          if (!destinations.length)
+            add('trigger.fromStage', 'stage_unavailable', trigger.fromStage);
+          else if (
+            trigger.stage !== null &&
+            trigger.stage !== 'any' &&
+            !destinations.includes(trigger.stage)
+          )
+            add('trigger.stage', 'stage_unavailable', trigger.stage);
         } else if (trigger.stage !== null && !isLeadStage(trigger.leadType, trigger.stage)) {
           add('trigger.stage', 'stage_unavailable', trigger.stage);
         }
@@ -1218,6 +1358,12 @@ export function checkFlowAgainstSite(
       case 'notify_staff':
         step.actorIds.forEach((actorId, index) => member(`${path}.actorIds.${index}`, actorId));
         break;
+      case 'send_data':
+        if (step.connectionId !== null && !site.connectionIds?.has(step.connectionId)) {
+          add(`${path}.connectionId`, 'connection_unavailable', step.connectionId);
+        }
+        // A detail that is gone or may not be shown is left out when it sends.
+        break;
       case 'if_else':
         if (step.condition) visitGroup(step.condition, `${path}.condition`);
         break;
@@ -1304,8 +1450,18 @@ export function overlappingEmailFlows(flows: readonly FlowForOverlap[]): FlowOve
       }
     } else if (trigger.kind === 'stage_entered') {
       const { leadType, stage } = trigger;
-      put(`stage:${leadType}:${stage}`, { kind: 'stage_entered', leadType, stage }, flow, false);
-      if (submittedLeadStage(leadType) === stage) {
+      const targets =
+        trigger.fromStage !== undefined && stage === 'any'
+          ? statusDestinations(leadType, trigger.fromStage)
+          : [stage];
+      for (const target of targets)
+        put(
+          `stage:${leadType}:${target}`,
+          { kind: 'stage_entered', leadType, stage: target },
+          flow,
+          false,
+        );
+      if (trigger.fromStage === undefined && submittedLeadStage(leadType) === stage) {
         put(`submitted:${leadType}`, { kind: 'lead_submitted', leadType }, flow, false);
       }
     }
@@ -1315,6 +1471,17 @@ export function overlappingEmailFlows(flows: readonly FlowForOverlap[]): FlowOve
     if (bucket.flows.length < 2) continue;
     // Stage flows alone on a submission are warned about on their stage's own event.
     if (bucket.event.kind === 'lead_submitted' && bucket.submissions === 0) continue;
+    // Different exact origins cannot fire on the same move. Only warn about
+    // potential overlaps when a source is shared or one rule accepts any.
+    const origins = bucket.flows
+      .map((f) => flows.find((v) => v.key === f.key)?.definition?.trigger)
+      .map((t) => (t?.kind === 'stage_entered' ? t.fromStage : undefined));
+    const filtered = origins.some((o) => o === undefined || o === 'any');
+    if (!filtered)
+      bucket.flows = bucket.flows.filter((_, i) =>
+        origins.some((o, j) => i !== j && o === origins[i]),
+      );
+    if (bucket.flows.length < 2) continue;
     const words =
       bucket.event.kind === 'lead_submitted'
         ? `${typeInWords(bucket.event.leadType)} is submitted`
@@ -1322,7 +1489,7 @@ export function overlappingEmailFlows(flows: readonly FlowForOverlap[]): FlowOve
     warnings.push({
       event: bucket.event,
       flows: bucket.flows,
-      message: `Customers get ${bucket.flows.length} emails when ${words}: ${bucket.flows
+      message: `${origins.some((o) => o !== undefined) ? 'Multiple flows may email customers' : `Customers get ${bucket.flows.length} emails`} when ${words}: ${bucket.flows
         .map((entry) => entry.name)
         .join(', ')}.`,
     });
