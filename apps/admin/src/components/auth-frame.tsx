@@ -6,7 +6,7 @@ function AuthBrand({ className }: { className?: string }) {
   return (
     <div className={className}>
       <span className="auth-monogram" aria-hidden="true">
-        GT
+        CP
       </span>
       <span className="auth-wordmark">Canadian Plans CRM</span>
     </div>
